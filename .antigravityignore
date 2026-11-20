@@ -1,0 +1,14 @@
+.git/
+node_modules/
+__pycache__/
+.venv/
+venv/
+.runtimes/
+dist/
+build/
+.next/
+*.pyc
+*.gguf
+*.png
+*.jpg
+*.mp4
