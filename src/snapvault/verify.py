@@ -11,6 +11,11 @@ from snapvault.snapshot import load_snapshot
 
 def verify_repo(repo: CasRepository) -> VerifyReport:
     """Scrub all CAS chunks and snapshot manifests for bitrot or missing references."""
+    with repo.lock(exclusive=False):
+        return _verify_repo_locked(repo)
+
+
+def _verify_repo_locked(repo: CasRepository) -> VerifyReport:
     started = time.monotonic()
     errors: list[str] = []
 
@@ -77,12 +82,7 @@ def verify_repo(repo: CasRepository) -> VerifyReport:
                 snapshots_corrupt += 1
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
-    ok = (
-        chunks_corrupt == 0
-        and chunks_missing == 0
-        and snapshots_corrupt == 0
-        and len(errors) == 0
-    )
+    ok = chunks_corrupt == 0 and chunks_missing == 0 and snapshots_corrupt == 0 and len(errors) == 0
     return VerifyReport(
         ok=ok,
         chunks_checked=chunks_checked,

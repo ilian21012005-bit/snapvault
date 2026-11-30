@@ -239,6 +239,48 @@ class TestCliAndWeb(unittest.TestCase):
 
             status, _, _ = _http_request(port, "GET", "/api/stats", headers={"Cookie": cookie_pair})
             self.assertEqual(status, 401)
+
+            # 5. Cross-port Origin / Sec-Fetch-Site / non-JSON POST rejected
+            status, hdrs, _ = _http_request(
+                port,
+                "POST",
+                "/api/session",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"token": token}).encode("utf-8"),
+            )
+            fresh_cookie = hdrs.get("set-cookie", "").split(";", 1)[0]
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/prune",
+                headers={
+                    "Cookie": fresh_cookie,
+                    "Origin": f"http://127.0.0.1:{port + 1}",
+                    "Content-Type": "application/json",
+                },
+                body=b'{"dry_run": true}',
+            )
+            self.assertEqual(status, 403)
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/prune",
+                headers={
+                    "Cookie": fresh_cookie,
+                    "Sec-Fetch-Site": "same-site",
+                    "Content-Type": "application/json",
+                },
+                body=b'{"dry_run": true}',
+            )
+            self.assertEqual(status, 403)
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/prune",
+                headers={"Cookie": fresh_cookie, "Content-Type": "text/plain"},
+                body=b'{"dry_run": true}',
+            )
+            self.assertEqual(status, 400)
         finally:
             server.shutdown()
             server.server_close()

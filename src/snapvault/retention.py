@@ -63,6 +63,15 @@ def prune_repo(
     dry_run: bool = True,
 ) -> PruneReport:
     """Prune expired snapshots according to policy and garbage-collect unreferenced chunks."""
+    with repo.lock(exclusive=not dry_run):
+        return _prune_repo_locked(repo, policy, dry_run=dry_run)
+
+
+def _prune_repo_locked(
+    repo: CasRepository,
+    policy: RetentionPolicy,
+    dry_run: bool = True,
+) -> PruneReport:
     snapshots = list_snapshots(repo)
     kept_ids, deleted_ids = select_gfs_retention(snapshots, policy)
     kept_set = set(kept_ids)
