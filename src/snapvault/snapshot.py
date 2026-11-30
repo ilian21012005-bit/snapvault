@@ -59,9 +59,13 @@ def _parse_manifest_dict(raw: dict[str, Any], verify_checksum: bool = True) -> S
             raise CorruptDataError("Manifest 'files' must be a list")
 
         entries: list[FileEntry] = []
+        seen_paths: set[str] = set()
         for item in raw_files:
             rel_path = str(item["path"])
             validate_relative_path(rel_path)
+            if rel_path in seen_paths:
+                raise CorruptDataError(f"Duplicate path in manifest: {rel_path}")
+            seen_paths.add(rel_path)
             chunks = tuple(
                 ChunkRef(
                     sha256=validate_sha256_hex(str(c["sha256"])),
@@ -124,6 +128,16 @@ def create_snapshot(
         raise RepositoryError(f"Source directory does not exist: {source_dir}")
 
     source_root = source_dir.resolve(strict=True)
+    with repo.lock(exclusive=True):
+        return _create_snapshot_locked(repo, source_root, label=label)
+
+
+def _create_snapshot_locked(
+    repo: CasRepository,
+    source_root: Path,
+    *,
+    label: str | None = None,
+) -> SnapshotManifest:
     entries: list[FileEntry] = []
     skipped_symlinks = 0
     total_bytes = 0
@@ -241,15 +255,22 @@ def load_snapshot(
 
 def list_snapshots(repo: CasRepository) -> list[SnapshotManifest]:
     """Return all snapshots sorted newest-first."""
-    if not repo.snapshots_dir.is_dir():
-        return []
-    manifests: list[SnapshotManifest] = []
-    for path in sorted(repo.snapshots_dir.glob("*.json")):
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
+    with repo.lock(exclusive=False):
+        if not repo.snapshots_dir.is_dir():
+            return []
+        manifests: list[SnapshotManifest] = []
+        for path in sorted(repo.snapshots_dir.glob("*.json")):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise CorruptDataError(
+                    f"Failed to read snapshot manifest {path.name}: {exc}"
+                ) from exc
+            if not isinstance(raw, dict):
+                raise CorruptDataError(f"Snapshot manifest {path.name} JSON root must be an object")
             manifests.append(_parse_manifest_dict(raw, verify_checksum=True))
-    manifests.sort(key=lambda m: (m.created_at, m.id), reverse=True)
-    return manifests
+        manifests.sort(key=lambda m: (m.created_at, m.id), reverse=True)
+        return manifests
 
 
 def diff_snapshots(repo: CasRepository, id_a: str, id_b: str) -> DiffResult:
@@ -351,11 +372,19 @@ def restore_snapshot(
     restored_bytes = 0
 
     for entry, dest in destinations:
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RepositoryError(
+                f"Cannot prepare destination directory {dest.parent}: {exc}"
+            ) from exc
         file_hash = hashlib.sha256()
         written = 0
 
-        fd, tmp_name = tempfile.mkstemp(prefix=".restore-", dir=str(dest.parent))
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".restore-", dir=str(dest.parent))
+        except OSError as exc:
+            raise RepositoryError(f"Cannot create staging file in {dest.parent}: {exc}") from exc
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -380,6 +409,9 @@ def restore_snapshot(
 
             os.chmod(tmp_path, entry.mode & 0o777)
             os.replace(tmp_path, dest)
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise RepositoryError(f"Failed restoring {entry.path}: {exc}") from exc
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             raise

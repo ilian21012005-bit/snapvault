@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import sqlite3
+import threading
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
@@ -104,6 +107,35 @@ class CasRepository:
         self.snapshots_dir = self.root / "snapshots"
         self.config_path = self.root / "config.json"
         self.db_path = self.root / "index.db"
+        self.lock_path = self.root / ".snapvault.lock"
+        self._thread_lock = threading.RLock()
+        self._flock_depth = 0
+        self._flock_fd: int | None = None
+
+    @contextmanager
+    def lock(self, *, exclusive: bool = True) -> Generator[None]:
+        """Acquire a reentrant thread + OS advisory flock on the repository."""
+        with self._thread_lock:
+            if self._flock_depth == 0:
+                fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._flock_fd = fd
+            self._flock_depth += 1
+            try:
+                yield
+            finally:
+                self._flock_depth -= 1
+                if self._flock_depth == 0 and self._flock_fd is not None:
+                    fd_to_close = self._flock_fd
+                    self._flock_fd = None
+                    try:
+                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd_to_close)
 
     @classmethod
     def init(cls, path: Path, exist_ok: bool = False) -> CasRepository:
@@ -141,11 +173,16 @@ class CasRepository:
             raise RepositoryError(f"Not a valid SnapVault repository: {repo.root}")
         return repo
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Generator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -232,7 +269,10 @@ class CasRepository:
         if not path.is_file():
             raise CorruptDataError(f"Missing chunk {digest}")
 
-        compressed = path.read_bytes()
+        try:
+            compressed = path.read_bytes()
+        except OSError as exc:
+            raise CorruptDataError(f"Failed to read chunk {digest}: {exc}") from exc
         try:
             raw = zlib.decompress(compressed)
         except zlib.error as exc:

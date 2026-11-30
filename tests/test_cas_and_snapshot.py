@@ -170,3 +170,25 @@ class TestCasAndSnapshot(unittest.TestCase):
         with self.assertRaises(PathValidationError):
             restore_snapshot(repo, snap_nested.id, target_sym)
         self.assertFalse((outside_dir / "file.txt").exists())
+
+    def test_corrupt_and_duplicate_manifest_rejected(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "a.txt").write_text("alpha", encoding="utf-8")
+        snap = create_snapshot(repo, self.src_dir, label="clean")
+
+        manifest_path = repo.snapshots_dir / f"{snap.id}.json"
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # Duplicate entry path in manifest (with recomputed checksum) must raise CorruptDataError
+        dup_entry = dict(raw["files"][0])
+        raw["files"].append(dup_entry)
+        raw["file_count"] = len(raw["files"])
+        body = {k: v for k, v in raw.items() if k != "root_checksum"}
+        raw["root_checksum"] = compute_root_checksum(body)
+        manifest_path.write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, snap.id)
+
+        # Invalid JSON in snapshot directory must make list_snapshots raise CorruptDataError
+        manifest_path.write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(CorruptDataError):
+            list_snapshots(repo)

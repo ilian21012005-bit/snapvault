@@ -170,6 +170,22 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _check_post_csrf(self) -> bool:
+        expected = f"http://{self.app_server.server_address[0]}:{self.app_server.server_address[1]}"
+        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        allowed_origins = {expected.lower()}
+        if host_hdr:
+            allowed_origins.add(f"http://{host_hdr}")
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if origin and origin not in allowed_origins:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-origin POST rejected"})
+            return False
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Cross-site POST rejected"})
+            return False
+        return True
+
     def _read_json_body(self) -> dict[str, Any]:
         raw_len = self.headers.get("Content-Length", "0")
         try:
@@ -180,6 +196,9 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             raise RepositoryError("Payload too large")
         if length == 0:
             return {}
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            raise PathValidationError("Content-Type must be application/json")
         try:
             parsed = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -298,6 +317,8 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
 
     def do_POST(self) -> None:
+        if not self._check_post_csrf():
+            return
         path = urlparse(self.path).path
         if path == "/api/session":
             self._run_api(self._handle_login)
