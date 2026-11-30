@@ -1,0 +1,77 @@
+"""Validation and sanitization helpers for the SnapVault HTTP server."""
+
+from __future__ import annotations
+
+import ipaddress
+from pathlib import PurePosixPath
+from typing import Any
+
+from snapvault.models import PathValidationError
+
+_MAX_EXCLUDE_PATTERNS = 100
+_MAX_PATTERN_LEN = 200
+_DISALLOWED_FILENAME_CHARS = frozenset({'"', "'", "\\", "/", ";", "\r", "\n"})
+
+
+def format_host_for_url(host: str) -> str:
+    """Wrap bare IPv6 addresses in square brackets for valid HTTP URLs/Origins."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True only if host is a loopback address or 'localhost'."""
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_non_neg_int(value: Any, name: str) -> int:
+    """Parse a non-negative integer field, rejecting booleans and negatives."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PathValidationError(f"{name} must be a non-negative integer")
+    return value
+
+
+def parse_exclude_patterns(raw: Any) -> list[str]:
+    """Validate optional exclude_patterns list (<=100 trimmed strings, <=200 chars)."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PathValidationError("'exclude_patterns' must be a list of strings")
+    if len(raw) > _MAX_EXCLUDE_PATTERNS:
+        raise PathValidationError(
+            f"'exclude_patterns' exceeds maximum of {_MAX_EXCLUDE_PATTERNS} items"
+        )
+
+    patterns: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise PathValidationError("Each item in 'exclude_patterns' must be a string")
+        trimmed = item.strip()
+        if not trimmed:
+            raise PathValidationError("Exclude patterns must not be empty")
+        if "\x00" in trimmed:
+            raise PathValidationError("Exclude patterns must not contain NUL bytes")
+        if len(trimmed) > _MAX_PATTERN_LEN:
+            raise PathValidationError(
+                f"Exclude pattern exceeds maximum of {_MAX_PATTERN_LEN} characters"
+            )
+        patterns.append(trimmed)
+    return patterns
+
+
+def sanitize_download_filename(rel_path: str) -> str:
+    """Return a safe ASCII basename for Content-Disposition attachment headers."""
+    base = PurePosixPath(rel_path).name
+    cleaned = "".join(
+        ch for ch in base if 0x20 <= ord(ch) < 0x7F and ch not in _DISALLOWED_FILENAME_CHARS
+    ).strip()
+    if not cleaned or cleaned in (".", ".."):
+        return "download.bin"
+    return cleaned

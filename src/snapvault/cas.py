@@ -102,7 +102,8 @@ class CasRepository:
     """SQLite-indexed Content-Addressable Storage repository."""
 
     def __init__(self, root: Path) -> None:
-        self.root = root.resolve()
+        self.raw_root = Path(root)
+        self.root = self.raw_root.resolve()
         self.chunks_dir = self.root / "chunks"
         self.snapshots_dir = self.root / "snapshots"
         self.config_path = self.root / "config.json"
@@ -319,6 +320,12 @@ class CasRepository:
                 "SELECT sha256, raw_size, stored_size FROM chunks ORDER BY sha256"
             ).fetchall()
         return [(str(r["sha256"]), int(r["raw_size"]), int(r["stored_size"])) for r in rows]
+
+    def sqlite_integrity_check(self) -> list[str]:
+        """Run SQLite PRAGMA integrity_check and return result rows."""
+        with self._connect() as conn:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        return [str(row[0]) for row in rows]
 
     def delete_chunks(self, digests: Iterable[str]) -> tuple[int, int]:
         """Remove unreferenced chunks from disk and index; return (count, bytes_reclaimed)."""

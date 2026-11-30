@@ -194,18 +194,56 @@
     }
   }
 
+  async function downloadSnapshotFile(snapshotId, relPath) {
+    clearBanner();
+    const url = `/api/snapshots/${encodeURIComponent(snapshotId)}/file?path=${encodeURIComponent(relPath)}`;
+    try {
+      const resp = await fetch(url, { credentials: "same-origin" });
+      if (resp.status === 401) {
+        const errBox = el("auth-error");
+        if (errBox) {
+          errBox.textContent = "Authentication required";
+          errBox.classList.remove("hidden");
+        }
+        setAuthenticated(false);
+        return;
+      }
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = blobUrl;
+      const baseName = relPath.split("/").pop() || "download.bin";
+      anchor.download = baseName;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    } catch (err) {
+      showBanner(`Download failed: ${err.message}`, "danger");
+    }
+  }
+
   function renderExplorerFiles() {
     const manifest = state.selectedManifest;
     const tbody = el("explorer-tbody");
-    if (!manifest) return;
+    const countBadge = el("explorer-count-badge");
+    if (!manifest) {
+      countBadge.textContent = "0 / 0 files";
+      return;
+    }
 
     const query = el("file-filter").value.trim().toLowerCase();
     const filtered = manifest.files.filter((f) => f.path.toLowerCase().includes(query));
+    countBadge.textContent = `${filtered.length} / ${manifest.files.length} files`;
 
     if (filtered.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 4;
+      td.colSpan = 5;
       td.className = "muted-text";
       td.textContent = query ? "No files match your filter." : "Snapshot contains 0 files.";
       tr.appendChild(td);
@@ -233,7 +271,17 @@
       tdSha.title = file.sha256;
       tdSha.textContent = shortSha(file.sha256);
 
-      tr.append(tdPath, tdSize, tdChunks, tdSha);
+      const tdAction = document.createElement("td");
+      tdAction.className = "num";
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.className = "btn btn-secondary btn-sm";
+      dlBtn.textContent = "Download";
+      dlBtn.setAttribute("aria-label", `Download ${file.path}`);
+      dlBtn.addEventListener("click", () => downloadSnapshotFile(manifest.id, file.path));
+      tdAction.appendChild(dlBtn);
+
+      tr.append(tdPath, tdSize, tdChunks, tdSha, tdAction);
       return tr;
     });
     tbody.replaceChildren(...rows);
@@ -459,7 +507,13 @@
       });
       dialog.close();
       state.lastPrunePreview = null;
-      el("prune-open-dialog-btn").disabled = true;
+      const openDialogBtn = el("prune-open-dialog-btn");
+      const shouldMoveFocus =
+        document.activeElement === openDialogBtn || document.activeElement === document.body;
+      openDialogBtn.disabled = true;
+      if (shouldMoveFocus) {
+        el("prune-preview-btn")?.focus();
+      }
       el("prune-preview-box").textContent =
         `Pruned ${report.deleted_ids.length} snapshot(s) and reclaimed ${formatBytes(report.bytes_reclaimed)}.`;
       showBanner(
@@ -482,9 +536,15 @@
     clearBanner();
     const source = el("backup-source").value.trim();
     const label = el("backup-label").value.trim();
+    const rawExclude = el("backup-exclude").value;
+    const excludePatterns = rawExclude
+      .split(/[\n,]+/)
+      .map((item) => item.trim())
+      .filter(Boolean);
     const payload = {};
     if (source) payload.source = source;
     if (label) payload.label = label;
+    if (excludePatterns.length > 0) payload.exclude_patterns = excludePatterns;
 
     try {
       const created = await apiFetch("/api/backup", {
@@ -526,6 +586,45 @@
     setAuthenticated(false);
   }
 
+  function isTypingTarget(target) {
+    if (!target) return false;
+    const tag = target.tagName;
+    return (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(target.isContentEditable)
+    );
+  }
+
+  function handleGlobalKeydown(event) {
+    if (event.key === "Escape") {
+      const dialog = el("prune-dialog");
+      if (dialog && dialog.open) {
+        dialog.close();
+      }
+      return;
+    }
+    if (el("prune-dialog")?.open) return;
+
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (el("dashboard-view").classList.contains("hidden")) return;
+    if (isTypingTarget(event.target)) return;
+
+    if (event.key === "/") {
+      event.preventDefault();
+      switchTab("tab-explorer");
+      const filterInput = el("file-filter");
+      if (filterInput) {
+        filterInput.focus();
+        filterInput.select();
+      }
+    } else if (event.key === "r") {
+      event.preventDefault();
+      refreshAll().catch((e) => showBanner(e.message, "danger"));
+    }
+  }
+
   function bindEvents() {
     el("theme-toggle").addEventListener("click", () => {
       const cur = document.documentElement.getAttribute("data-theme");
@@ -543,6 +642,7 @@
     el("prune-open-dialog-btn").addEventListener("click", openPruneDialog);
     el("prune-cancel-btn").addEventListener("click", () => el("prune-dialog").close());
     el("prune-confirm-btn").addEventListener("click", confirmPruneExecute);
+    document.addEventListener("keydown", handleGlobalKeydown);
 
     for (const tabId of ["tab-explorer", "tab-diff", "tab-prune"]) {
       el(tabId).addEventListener("click", () => switchTab(tabId));

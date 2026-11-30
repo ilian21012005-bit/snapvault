@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ from snapvault.cas import CasRepository
 from snapvault.models import CorruptDataError, RetentionPolicy, SnapshotManifest
 from snapvault.retention import prune_repo, select_gfs_retention
 from snapvault.snapshot import compute_root_checksum, create_snapshot, restore_snapshot
-from snapvault.verify import verify_repo
+from snapvault.verify import run_doctor, verify_repo
 
 
 def _fake_manifest(snap_id: str, created_at: str) -> SnapshotManifest:
@@ -138,3 +139,123 @@ class TestVerifyAndRetention(unittest.TestCase):
         self.assertGreater(executed.bytes_reclaimed, 0)
         self.assertFalse(s1_path.exists())
         self.assertTrue(verify_repo(repo).ok)
+
+    def test_doctor_healthy_repo(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "file.txt").write_text("healthy payload", encoding="utf-8")
+        create_snapshot(repo, self.src_dir)
+
+        report = run_doctor(repo)
+        self.assertTrue(report.ok)
+        self.assertEqual(report.snapshot_count, 1)
+        self.assertEqual(report.orphaned_chunk_count, 0)
+        self.assertEqual(report.format_version, 1)
+        self.assertEqual(report.sqlite_integrity, "ok")
+        self.assertEqual(report.issues, ())
+
+    def test_doctor_detects_permission_and_symlink_issues(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "file.txt").write_text("payload", encoding="utf-8")
+        create_snapshot(repo, self.src_dir)
+
+        os.chmod(repo.config_path, 0o644)
+        os.chmod(repo.chunks_dir, 0o740)
+        bad_perms = run_doctor(repo)
+        self.assertFalse(bad_perms.ok)
+        self.assertTrue(any("config.json" in issue for issue in bad_perms.issues))
+        self.assertTrue(any("chunks directory" in issue for issue in bad_perms.issues))
+
+        os.chmod(repo.config_path, 0o600)
+        os.chmod(repo.chunks_dir, 0o700)
+
+        # Add a symlink inside snapshots dir
+        evil_target = self.root / "outside.json"
+        evil_target.write_text("{}", encoding="utf-8")
+        (repo.snapshots_dir / "evil.json").symlink_to(evil_target)
+        bad_sym = run_doctor(repo)
+        self.assertFalse(bad_sym.ok)
+        self.assertTrue(any("symlink" in issue for issue in bad_sym.issues))
+
+    def test_doctor_detects_invalid_config_version(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        cfg = json.loads(repo.config_path.read_text(encoding="utf-8"))
+        cfg["format_version"] = 99
+        repo.config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        os.chmod(repo.config_path, 0o600)
+
+        report = run_doctor(repo)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.format_version, 99)
+        self.assertTrue(any("format_version" in issue for issue in report.issues))
+
+    def test_doctor_detects_orphaned_chunks(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "file.txt").write_text("kept", encoding="utf-8")
+        create_snapshot(repo, self.src_dir)
+        repo.put_chunk(b"unreferenced orphan chunk bytes")
+
+        report = run_doctor(repo)
+        self.assertFalse(report.ok)
+        self.assertEqual(report.snapshot_count, 1)
+        self.assertEqual(report.orphaned_chunk_count, 1)
+        self.assertTrue(any("orphaned" in issue for issue in report.issues))
+
+    def test_doctor_detects_symlink_root_missing_config_and_chunk_inconsistencies(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "file.txt").write_text("doctor test payload", encoding="utf-8")
+        snap = create_snapshot(repo, self.src_dir)
+        chunk_sha = snap.files[0].chunks[0].sha256
+        chunk_file = repo.chunk_path(chunk_sha)
+        shard_dir = chunk_file.parent
+        manifest_file = repo.snapshots_dir / f"{snap.id}.json"
+
+        # 1. Symlinked repo root is flagged
+        sym_repo = self.root / "vault_symlink"
+        sym_repo.symlink_to(self.repo_dir)
+        sym_report = run_doctor(CasRepository(sym_repo))
+        self.assertFalse(sym_report.ok)
+        self.assertTrue(any("root directory must not be a symlink" in i for i in sym_report.issues))
+
+        # 2. Wrong permissions on shard dir, chunk file, and manifest file
+        os.chmod(shard_dir, 0o740)
+        os.chmod(chunk_file, 0o640)
+        os.chmod(manifest_file, 0o640)
+        perm_report = run_doctor(repo)
+        self.assertFalse(perm_report.ok)
+        self.assertTrue(any("Chunk shard directory" in i for i in perm_report.issues))
+        self.assertTrue(any("Chunk file" in i for i in perm_report.issues))
+        self.assertTrue(any("Snapshot manifest" in i for i in perm_report.issues))
+        os.chmod(shard_dir, 0o700)
+        os.chmod(chunk_file, 0o600)
+        os.chmod(manifest_file, 0o600)
+
+        # 3. Unindexed chunk on disk (present on disk, absent from SQLite)
+        fake_sha = "a" * 64
+        unindexed_dir = repo.chunks_dir / "aa"
+        unindexed_dir.mkdir(mode=0o700, exist_ok=True)
+        unindexed_file = unindexed_dir / f"{fake_sha}.zlib"
+        unindexed_file.write_bytes(b"unindexed")
+        os.chmod(unindexed_file, 0o600)
+        unindexed_report = run_doctor(repo)
+        self.assertFalse(unindexed_report.ok)
+        self.assertEqual(unindexed_report.unindexed_disk_chunks, 1)
+        self.assertTrue(any("unindexed chunk" in i for i in unindexed_report.issues))
+        unindexed_file.unlink()
+
+        # 4. Missing referenced chunk + dangling SQLite record
+        saved_chunk_bytes = chunk_file.read_bytes()
+        chunk_file.unlink()
+        missing_report = run_doctor(repo)
+        self.assertFalse(missing_report.ok)
+        self.assertEqual(missing_report.missing_chunk_count, 1)
+        self.assertEqual(missing_report.dangling_db_chunks, 1)
+        self.assertTrue(any("missing chunk" in i for i in missing_report.issues))
+        self.assertTrue(any("dangling chunk record" in i for i in missing_report.issues))
+        chunk_file.write_bytes(saved_chunk_bytes)
+        os.chmod(chunk_file, 0o600)
+
+        # 5. Missing config.json detected cleanly
+        repo.config_path.unlink()
+        no_cfg_report = run_doctor(CasRepository(self.repo_dir))
+        self.assertFalse(no_cfg_report.ok)
+        self.assertTrue(any("config.json" in i for i in no_cfg_report.issues))
