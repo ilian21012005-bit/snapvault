@@ -17,7 +17,7 @@ fi
 
 if [[ -d tests ]] && compgen -G "tests/test_*.py" >/dev/null; then
   echo "==> [snapvault] unittest suite"
-  python3 -m unittest discover -s tests -p "test_*.py"
+  PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}src" python3 -m unittest discover -s tests -p "test_*.py"
 else
   echo "==> [snapvault] greenfield repo: no tests/test_*.py yet (test runner armed)"
 fi

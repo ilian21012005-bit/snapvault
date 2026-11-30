@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SnapVault — Local CAS Backup Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <span class="brand-mark" aria-hidden="true">SV</span>
+      <div>
+        <h1 class="brand-title">SnapVault</h1>
+        <p class="brand-sub" id="repo-path-label">Local CAS Backup Engine</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button type="button" id="theme-toggle" class="btn btn-secondary" aria-label="Toggle color theme">
+        Theme: Dark
+      </button>
+      <button type="button" id="refresh-btn" class="btn btn-secondary hidden">Refresh</button>
+      <button type="button" id="scrub-header-btn" class="btn btn-primary hidden">Run Scrub</button>
+      <button type="button" id="logout-btn" class="btn btn-ghost hidden">Sign Out</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="auth-view" class="auth-panel card" aria-labelledby="auth-heading">
+      <h2 id="auth-heading" class="section-title">Authenticate Session</h2>
+      <p class="muted-text">
+        Enter the SnapVault access token printed in your terminal to unlock the dashboard.
+      </p>
+      <form id="auth-form" class="stack-form">
+        <div class="field">
+          <label for="token-input">Access Token</label>
+          <input
+            id="token-input"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Paste Bearer / session token"
+            required
+          >
+        </div>
+        <div id="auth-error" class="alert alert-danger hidden" role="alert"></div>
+        <button type="submit" id="auth-submit" class="btn btn-primary">Unlock Dashboard</button>
+      </form>
+    </section>
+
+    <div id="dashboard-view" class="hidden">
+      <div id="global-banner" class="alert hidden" role="status" aria-live="polite"></div>
+
+      <section class="kpi-grid" aria-label="Repository metrics">
+        <article class="card kpi-card">
+          <span class="kpi-label">Logical Size</span>
+          <strong class="kpi-value tabular" id="kpi-logical">—</strong>
+          <span class="kpi-meta" id="kpi-files-meta">Across all snapshots</span>
+        </article>
+        <article class="card kpi-card">
+          <span class="kpi-label">Stored Size (Compressed)</span>
+          <strong class="kpi-value tabular" id="kpi-stored">—</strong>
+          <span class="kpi-meta" id="kpi-savings-meta">Space saved: —</span>
+        </article>
+        <article class="card kpi-card">
+          <span class="kpi-label">Dedup Ratio</span>
+          <strong class="kpi-value tabular" id="kpi-ratio">—</strong>
+          <span class="kpi-meta">Logical / Stored bytes</span>
+        </article>
+        <article class="card kpi-card">
+          <span class="kpi-label">Snapshots / Chunks</span>
+          <strong class="kpi-value tabular" id="kpi-counts">—</strong>
+          <span class="kpi-meta" id="kpi-unique-raw">Unique raw: —</span>
+        </article>
+      </section>
+
+      <section class="card scrub-strip" aria-labelledby="scrub-heading">
+        <div class="scrub-info">
+          <div class="scrub-header-row">
+            <h2 id="scrub-heading" class="section-title">Anti-Bitrot Integrity Scrub</h2>
+            <span id="scrub-badge" class="badge badge-neutral">Not run yet</span>
+          </div>
+          <p id="scrub-summary" class="muted-text">
+            Verifies every zlib chunk SHA-256 digest and snapshot root checksum on disk.
+          </p>
+        </div>
+        <div class="scrub-actions">
+          <button type="button" id="run-scrub-btn" class="btn btn-primary">Verify Integrity</button>
+        </div>
+      </section>
+
+      <div class="workspace-grid">
+        <aside class="sidebar-col">
+          <section class="card" aria-labelledby="backup-heading">
+            <h2 id="backup-heading" class="section-title">Create Snapshot</h2>
+            <form id="backup-form" class="stack-form">
+              <div class="field">
+                <label for="backup-source">Source Directory</label>
+                <input
+                  id="backup-source"
+                  type="text"
+                  placeholder="/path/to/source (or default)"
+                >
+              </div>
+              <div class="field">
+                <label for="backup-label">Label (optional)</label>
+                <input id="backup-label" type="text" placeholder="e.g. pre-deploy">
+              </div>
+              <button type="submit" id="backup-submit" class="btn btn-primary">
+                Run Backup
+              </button>
+            </form>
+          </section>
+
+          <section class="card" aria-labelledby="timeline-heading">
+            <div class="card-header">
+              <h2 id="timeline-heading" class="section-title">Snapshot Timeline</h2>
+              <span id="timeline-count" class="badge badge-neutral tabular">0</span>
+            </div>
+            <div id="timeline-state" class="state-box">Loading snapshots...</div>
+            <ul id="snapshot-list" class="snapshot-list" aria-label="Snapshots"></ul>
+          </section>
+        </aside>
+
+        <section class="card inspector-col" aria-label="Snapshot workspace">
+          <div class="tabs" role="tablist" aria-label="Workspace panels">
+            <button
+              type="button"
+              role="tab"
+              id="tab-explorer"
+              class="tab-btn active"
+              aria-selected="true"
+              aria-controls="panel-explorer"
+            >
+              File Explorer
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-diff"
+              class="tab-btn"
+              aria-selected="false"
+              aria-controls="panel-diff"
+            >
+              Diff Viewer
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-prune"
+              class="tab-btn"
+              aria-selected="false"
+              aria-controls="panel-prune"
+            >
+              GFS Retention
+            </button>
+          </div>
+
+          <div id="panel-explorer" role="tabpanel" aria-labelledby="tab-explorer" class="tab-panel">
+            <div id="explorer-empty" class="state-box">
+              Select a snapshot from the timeline to inspect its files and SHA-256 digests.
+            </div>
+            <div id="explorer-content" class="hidden">
+              <div class="meta-bar">
+                <div>
+                  <div class="meta-id mono" id="exp-id"></div>
+                  <div class="muted-text" id="exp-details"></div>
+                </div>
+                <div class="search-box">
+                  <label for="file-filter" class="sr-only">Filter files</label>
+                  <input id="file-filter" type="search" placeholder="Filter file path...">
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Path</th>
+                      <th class="num">Size</th>
+                      <th class="num">Chunks</th>
+                      <th>SHA-256</th>
+                    </tr>
+                  </thead>
+                  <tbody id="explorer-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-diff" role="tabpanel" aria-labelledby="tab-diff" class="tab-panel hidden">
+            <form id="diff-form" class="diff-controls">
+              <div class="field">
+                <label for="diff-a">Base Snapshot (A)</label>
+                <select id="diff-a"></select>
+              </div>
+              <div class="field">
+                <label for="diff-b">Target Snapshot (B)</label>
+                <select id="diff-b"></select>
+              </div>
+              <div class="diff-btn-wrap">
+                <button type="submit" id="diff-run-btn" class="btn btn-primary">Compare</button>
+              </div>
+            </form>
+            <div id="diff-state" class="state-box">
+              Choose two snapshots and click Compare to inspect added, modified, and removed files.
+            </div>
+            <div id="diff-results" class="hidden">
+              <div class="diff-summary" id="diff-summary"></div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Change</th>
+                      <th>Path</th>
+                      <th class="num">Old Size</th>
+                      <th class="num">New Size</th>
+                    </tr>
+                  </thead>
+                  <tbody id="diff-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-prune" role="tabpanel" aria-labelledby="tab-prune" class="tab-panel hidden">
+            <p class="muted-text">
+              Configure Grandfather-Father-Son (GFS) retention buckets. Always preview before pruning.
+            </p>
+            <form id="prune-form" class="prune-grid">
+              <div class="field">
+                <label for="keep-last">Keep Last</label>
+                <input id="keep-last" type="number" min="0" value="5" required>
+              </div>
+              <div class="field">
+                <label for="keep-daily">Keep Daily</label>
+                <input id="keep-daily" type="number" min="0" value="7" required>
+              </div>
+              <div class="field">
+                <label for="keep-weekly">Keep Weekly</label>
+                <input id="keep-weekly" type="number" min="0" value="4" required>
+              </div>
+              <div class="field">
+                <label for="keep-monthly">Keep Monthly</label>
+                <input id="keep-monthly" type="number" min="0" value="6" required>
+              </div>
+              <div class="prune-actions">
+                <button type="submit" id="prune-preview-btn" class="btn btn-secondary">
+                  Preview Dry Run
+                </button>
+                <button type="button" id="prune-open-dialog-btn" class="btn btn-danger" disabled>
+                  Execute Prune...
+                </button>
+              </div>
+            </form>
+            <div id="prune-preview-box" class="state-box">
+              Run a dry-run preview to see which snapshots will be kept or removed.
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <dialog id="prune-dialog" role="alertdialog" aria-labelledby="prune-dialog-title" aria-describedby="prune-dialog-desc">
+    <h2 id="prune-dialog-title" class="section-title">Confirm Snapshot Prune</h2>
+    <p id="prune-dialog-desc" class="muted-text"></p>
+    <div id="prune-dialog-details" class="dialog-summary"></div>
+    <div class="dialog-actions">
+      <button type="button" id="prune-cancel-btn" class="btn btn-secondary">Cancel</button>
+      <button type="button" id="prune-confirm-btn" class="btn btn-danger">Delete &amp; GC Chunks</button>
+    </div>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,392 @@
+"""Hardened loopback-only HTTP server, Bearer/session auth, and REST API."""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import secrets
+import threading
+from collections.abc import Callable
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import parse_qs, urlparse
+
+from snapvault.cas import CasRepository
+from snapvault.models import (
+    CorruptDataError,
+    PathValidationError,
+    RepositoryError,
+    RetentionPolicy,
+    SnapshotNotFoundError,
+    SnapVaultError,
+    validate_snapshot_id,
+)
+from snapvault.retention import prune_repo
+from snapvault.snapshot import create_snapshot, diff_snapshots, list_snapshots, load_snapshot
+from snapvault.verify import verify_repo
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_MAX_BODY_BYTES = 1024 * 1024
+_MAX_SESSIONS = 64
+_COOKIE_NAME = "snapvault_session"
+
+CSP_HEADER = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+
+_STATIC_FILES: dict[str, tuple[str, str]] = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "application/javascript; charset=utf-8"),
+}
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True only if host is a loopback address or 'localhost'."""
+    normalized = host.strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+class SnapVaultHTTPServer(ThreadingHTTPServer):
+    """Loopback-only threaded HTTP server holding repository state and auth tokens."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        repo: CasRepository,
+        auth_token: str,
+        default_source: Path | None = None,
+    ) -> None:
+        host = server_address[0]
+        if not is_loopback_host(host):
+            raise RepositoryError(
+                f"Refusing non-loopback bind host {host!r}; SnapVault binds to loopback only"
+            )
+        if not auth_token:
+            raise RepositoryError("Auth token must not be empty")
+        self.repo = repo
+        self.auth_token = auth_token
+        self.default_source = default_source.resolve() if default_source else None
+        self.sessions: set[str] = set()
+        self.repo_lock = threading.Lock()
+        self.session_lock = threading.Lock()
+        super().__init__(server_address, SnapVaultRequestHandler)
+
+    def issue_session(self) -> str:
+        """Issue a new random session ID and store it with bounded capacity."""
+        session_id = secrets.token_urlsafe(32)
+        with self.session_lock:
+            if len(self.sessions) >= _MAX_SESSIONS:
+                self.sessions.clear()
+            self.sessions.add(session_id)
+        return session_id
+
+    def verify_session(self, candidate: str) -> bool:
+        """Verify session ID in constant time."""
+        with self.session_lock:
+            sessions_copy = list(self.sessions)
+        matched = False
+        for valid in sessions_copy:
+            if hmac.compare_digest(candidate, valid):
+                matched = True
+        return matched
+
+    def revoke_session(self, candidate: str | None) -> None:
+        """Remove a session ID if present."""
+        if not candidate:
+            return
+        with self.session_lock:
+            for existing in list(self.sessions):
+                if hmac.compare_digest(candidate, existing):
+                    self.sessions.discard(existing)
+
+
+class SnapVaultRequestHandler(BaseHTTPRequestHandler):
+    """HTTP request handler enforcing strict CSP, constant-time auth, and safe JSON APIs."""
+
+    server_version = "SnapVault"
+    sys_version = ""
+
+    @property
+    def app_server(self) -> SnapVaultHTTPServer:
+        return cast(SnapVaultHTTPServer, self.server)
+
+    def setup(self) -> None:
+        self.request.settimeout(15.0)
+        super().setup()
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _send_security_headers(self, is_api: bool = False) -> None:
+        self.send_header("Content-Security-Policy", CSP_HEADER)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if is_api:
+            self.send_header("Cache-Control", "no-store")
+
+    def _send_json(
+        self,
+        status: int,
+        payload: dict[str, Any],
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_security_headers(is_api=True)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if extra_headers:
+            for key, val in extra_headers:
+                self.send_header(key, val)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_static(self, filename: str, content_type: str) -> None:
+        target = (_STATIC_DIR / filename).resolve()
+        if not target.is_file() or target.parent != _STATIC_DIR.resolve():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Static asset not found"})
+            return
+        data = target.read_bytes()
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers(is_api=False)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise PathValidationError("Invalid Content-Length") from exc
+        if length < 0 or length > _MAX_BODY_BYTES:
+            raise RepositoryError("Payload too large")
+        if length == 0:
+            return {}
+        try:
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PathValidationError("Invalid JSON request body") from exc
+        if not isinstance(parsed, dict):
+            raise PathValidationError("JSON body must be an object")
+        return parsed
+
+    def _extract_cookie_session(self) -> str | None:
+        cookie_hdr = self.headers.get("Cookie")
+        if not cookie_hdr:
+            return None
+        cookie = SimpleCookie()
+        try:
+            cookie.load(cookie_hdr)
+        except Exception:
+            return None
+        morsel = cookie.get(_COOKIE_NAME)
+        return morsel.value if morsel else None
+
+    def _is_authenticated(self) -> bool:
+        auth_header = self.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer ") and hmac.compare_digest(
+            auth_header[7:], self.app_server.auth_token
+        ):
+            return True
+        session_id = self._extract_cookie_session()
+        return bool(session_id and self.app_server.verify_session(session_id))
+
+    def _require_auth(self) -> bool:
+        if self._is_authenticated():
+            return True
+        self._send_json(
+            HTTPStatus.UNAUTHORIZED,
+            {"error": "Authentication required"},
+            extra_headers=[("WWW-Authenticate", "Bearer")],
+        )
+        return False
+
+    def _run_api(self, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except SnapshotNotFoundError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+        except (PathValidationError, RepositoryError) as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except CorruptDataError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+        except SnapVaultError as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self._send_security_headers(is_api=False)
+            self.end_headers()
+            return
+        if path in _STATIC_FILES:
+            filename, ctype = _STATIC_FILES[path]
+            self._send_static(filename, ctype)
+            return
+        if path == "/api/health":
+            self._send_json(HTTPStatus.OK, {"status": "ok"})
+            return
+        if not path.startswith("/api/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+        if self._require_auth():
+            self._run_api(lambda: self._handle_api_get(path, parse_qs(parsed.query)))
+
+    def _handle_api_get(self, path: str, query: dict[str, list[str]]) -> None:
+        repo = self.app_server.repo
+        if path == "/api/stats":
+            with self.app_server.repo_lock:
+                stats = repo.get_stats().to_dict()
+            src = self.app_server.default_source
+            stats["default_source"] = str(src) if src else None
+            stats["repo_path"] = str(repo.root)
+            self._send_json(HTTPStatus.OK, stats)
+            return
+        if path == "/api/snapshots":
+            with self.app_server.repo_lock:
+                snaps = list_snapshots(repo)
+            items = [
+                {
+                    "id": s.id,
+                    "created_at": s.created_at,
+                    "source": s.source,
+                    "label": s.label,
+                    "file_count": s.file_count,
+                    "total_bytes": s.total_bytes,
+                    "root_checksum": s.root_checksum,
+                    "skipped_symlinks": s.skipped_symlinks,
+                }
+                for s in snaps
+            ]
+            self._send_json(HTTPStatus.OK, {"snapshots": items})
+            return
+        if path.startswith("/api/snapshots/"):
+            snap_id = validate_snapshot_id(path[len("/api/snapshots/") :])
+            with self.app_server.repo_lock:
+                manifest = load_snapshot(repo, snap_id, verify_checksum=True)
+            self._send_json(HTTPStatus.OK, manifest.to_dict())
+            return
+        if path == "/api/diff":
+            id_a, id_b = (query.get("a") or [""])[0], (query.get("b") or [""])[0]
+            if not id_a or not id_b:
+                raise PathValidationError("Query parameters 'a' and 'b' are required")
+            with self.app_server.repo_lock:
+                diff = diff_snapshots(repo, id_a, id_b)
+            self._send_json(HTTPStatus.OK, diff.to_dict())
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/api/session":
+            self._run_api(self._handle_login)
+            return
+        if path == "/api/logout":
+            self.app_server.revoke_session(self._extract_cookie_session())
+            clear = f"{_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+            self._send_json(HTTPStatus.OK, {"authenticated": False}, [("Set-Cookie", clear)])
+            return
+        if not path.startswith("/api/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+            return
+        if self._require_auth():
+            self._run_api(lambda: self._handle_api_post(path, self._read_json_body()))
+
+    def _handle_login(self) -> None:
+        body = self._read_json_body()
+        token = body.get("token")
+        if not isinstance(token, str) or not hmac.compare_digest(token, self.app_server.auth_token):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid access token"})
+            return
+        session_id = self.app_server.issue_session()
+        cookie_val = f"{_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/"
+        self._send_json(HTTPStatus.OK, {"authenticated": True}, [("Set-Cookie", cookie_val)])
+
+    def _handle_api_post(self, path: str, body: dict[str, Any]) -> None:
+        repo = self.app_server.repo
+        if path == "/api/verify":
+            with self.app_server.repo_lock:
+                report = verify_repo(repo)
+            self._send_json(HTTPStatus.OK, report.to_dict())
+            return
+        if path == "/api/backup":
+            raw_source = body.get("source")
+            if raw_source is not None:
+                if not isinstance(raw_source, str) or not raw_source.strip():
+                    raise PathValidationError("'source' must be a non-empty path string")
+                source_path = Path(raw_source.strip())
+            elif self.app_server.default_source is not None:
+                source_path = self.app_server.default_source
+            else:
+                raise PathValidationError("No source directory provided or configured")
+            raw_label = body.get("label")
+            label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+            with self.app_server.repo_lock:
+                manifest = create_snapshot(repo, source_path, label=label)
+            self._send_json(
+                HTTPStatus.CREATED,
+                {
+                    "id": manifest.id,
+                    "created_at": manifest.created_at,
+                    "source": manifest.source,
+                    "label": manifest.label,
+                    "file_count": manifest.file_count,
+                    "total_bytes": manifest.total_bytes,
+                    "root_checksum": manifest.root_checksum,
+                },
+            )
+            return
+        if path == "/api/prune":
+            policy = RetentionPolicy(
+                keep_last=_parse_non_neg_int(body.get("keep_last", 5), "keep_last"),
+                keep_daily=_parse_non_neg_int(body.get("keep_daily", 7), "keep_daily"),
+                keep_weekly=_parse_non_neg_int(body.get("keep_weekly", 4), "keep_weekly"),
+                keep_monthly=_parse_non_neg_int(body.get("keep_monthly", 6), "keep_monthly"),
+            )
+            with self.app_server.repo_lock:
+                report = prune_repo(repo, policy, dry_run=bool(body.get("dry_run", True)))
+            self._send_json(HTTPStatus.OK, report.to_dict())
+            return
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
+
+
+def _parse_non_neg_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise PathValidationError(f"{name} must be a non-negative integer")
+    return value
+
+
+def create_server(
+    repo: CasRepository,
+    host: str = "127.0.0.1",
+    port: int = 8772,
+    auth_token: str | None = None,
+    default_source: Path | None = None,
+) -> tuple[SnapVaultHTTPServer, str]:
+    """Instantiate a loopback-only SnapVault HTTP server and return (server, token)."""
+    token = auth_token or secrets.token_urlsafe(32)
+    server = SnapVaultHTTPServer(
+        (host, port), repo=repo, auth_token=token, default_source=default_source
+    )
+    return server, token
