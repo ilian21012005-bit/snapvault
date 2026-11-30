@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from snapvault.cas import CasRepository
-from snapvault.models import RetentionPolicy, SnapVaultError
+from snapvault.models import RepositoryError, RetentionPolicy, SnapVaultError
 from snapvault.retention import prune_repo
 from snapvault.snapshot import (
     create_snapshot,
@@ -20,8 +20,9 @@ from snapvault.snapshot import (
     load_snapshot,
     restore_snapshot,
 )
-from snapvault.verify import verify_repo
+from snapvault.verify import run_doctor, verify_repo
 from snapvault.web import create_server
+from snapvault.web_utils import format_host_for_url
 
 
 def _print_json(payload: Any) -> None:
@@ -55,6 +56,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.add_argument("--repo", required=True, type=Path, help="Repository directory path")
     p_backup.add_argument("--source", required=True, type=Path, help="Source directory to back up")
     p_backup.add_argument("--label", default=None, help="Optional snapshot label")
+    p_backup.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Exclude files or directories matching glob pattern (repeatable)",
+    )
     p_backup.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_list = sub.add_parser("list", help="List snapshots in the repository")
@@ -84,6 +92,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify", help="Run anti-bitrot verification on chunks & manifests")
     p_verify.add_argument("--repo", required=True, type=Path, help="Repository directory path")
     p_verify.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_doctor = sub.add_parser(
+        "doctor", help="Check repository permissions, symlinks, SQLite integrity, and orphans"
+    )
+    p_doctor.add_argument("--repo", required=True, type=Path, help="Repository directory path")
+    p_doctor.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_prune = sub.add_parser("prune", help="Apply GFS retention policy and garbage-collect chunks")
     p_prune.add_argument("--repo", required=True, type=Path, help="Repository directory path")
@@ -116,7 +130,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_backup(args: argparse.Namespace) -> int:
     repo = CasRepository.open(args.repo)
-    manifest = create_snapshot(repo, args.source, label=args.label)
+    manifest = create_snapshot(repo, args.source, label=args.label, exclude_patterns=args.exclude)
     stats = repo.get_stats()
     if args.json:
         _print_json({"snapshot": manifest.to_dict(), "stats": stats.to_dict()})
@@ -219,6 +233,25 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    raw_path: Path = args.repo
+    if not raw_path.exists() and not raw_path.is_symlink():
+        raise RepositoryError(f"Repository path does not exist: {raw_path}")
+    report = run_doctor(CasRepository(raw_path))
+    if args.json:
+        _print_json(report.to_dict())
+    else:
+        status = "OK" if report.ok else "ISSUES"
+        print(
+            f"Doctor {status}: {report.snapshot_count} snapshots, "
+            f"{report.orphaned_chunk_count} orphaned chunks, "
+            f"{len(report.issues)} issue(s)"
+        )
+        for issue in report.issues:
+            print(f"  ISSUE: {issue}", file=sys.stderr)
+    return 0 if report.ok else 1
+
+
 def _cmd_prune(args: argparse.Namespace) -> int:
     repo = CasRepository.open(args.repo)
     policy = RetentionPolicy(
@@ -251,7 +284,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         default_source=args.source,
     )
     actual_host, actual_port = server.server_address[:2]
-    print(f"SnapVault Dashboard: http://{actual_host}:{actual_port}")
+    print(f"SnapVault Dashboard: http://{format_host_for_url(str(actual_host))}:{actual_port}")
     print(f"Access Token: {effective_token}", flush=True)
     try:
         server.serve_forever()
@@ -270,6 +303,7 @@ _DISPATCH = {
     "diff": _cmd_diff,
     "restore": _cmd_restore,
     "verify": _cmd_verify,
+    "doctor": _cmd_doctor,
     "prune": _cmd_prune,
     "serve": _cmd_serve,
 }

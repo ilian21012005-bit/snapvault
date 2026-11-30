@@ -6,10 +6,14 @@ import hashlib
 import json
 import os
 import tempfile
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from snapvault.cas import CasRepository
+from snapvault.ignore import is_ignored as _is_ignored
+from snapvault.ignore import load_ignore_patterns as _load_ignore_patterns
+from snapvault.ignore import should_prune_dir as _should_prune_dir
 from snapvault.models import (
     ChunkRef,
     CorruptDataError,
@@ -122,6 +126,8 @@ def create_snapshot(
     repo: CasRepository,
     source_dir: Path,
     label: str | None = None,
+    *,
+    exclude_patterns: Sequence[str] = (),
 ) -> SnapshotManifest:
     """Create an immutable snapshot of source_dir inside repo."""
     if not source_dir.exists() or not source_dir.is_dir():
@@ -129,7 +135,12 @@ def create_snapshot(
 
     source_root = source_dir.resolve(strict=True)
     with repo.lock(exclusive=True):
-        return _create_snapshot_locked(repo, source_root, label=label)
+        return _create_snapshot_locked(
+            repo,
+            source_root,
+            label=label,
+            exclude_patterns=exclude_patterns,
+        )
 
 
 def _create_snapshot_locked(
@@ -137,7 +148,9 @@ def _create_snapshot_locked(
     source_root: Path,
     *,
     label: str | None = None,
+    exclude_patterns: Sequence[str] = (),
 ) -> SnapshotManifest:
+    patterns = _load_ignore_patterns(source_root, exclude_patterns)
     entries: list[FileEntry] = []
     skipped_symlinks = 0
     total_bytes = 0
@@ -155,12 +168,19 @@ def _create_snapshot_locked(
                 if not is_within_root(target, source_root):
                     skipped_symlinks += 1
                 continue
+            rel_dir = dpath.relative_to(source_root).as_posix()
+            if _should_prune_dir(rel_dir, patterns):
+                continue
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
 
         for fname in sorted(filenames):
             fpath = current_path / fname
             if _is_repo_subdir(fpath, repo.root):
+                continue
+
+            rel_posix = fpath.relative_to(source_root).as_posix()
+            if _is_ignored(rel_posix, False, patterns):
                 continue
 
             if fpath.is_symlink():
@@ -176,7 +196,6 @@ def _create_snapshot_locked(
                     continue
                 read_path = fpath
 
-            rel_posix = fpath.relative_to(source_root).as_posix()
             validate_relative_path(rel_posix)
             stat_info = read_path.stat()
             file_sha, size, chunks = repo.ingest_file(read_path)
@@ -388,13 +407,7 @@ def restore_snapshot(
         tmp_path = Path(tmp_name)
         try:
             with os.fdopen(fd, "wb") as handle:
-                for chunk_ref in entry.chunks:
-                    chunk_bytes = repo.read_chunk(chunk_ref.sha256)
-                    if len(chunk_bytes) != chunk_ref.length:
-                        raise CorruptDataError(
-                            f"Chunk length mismatch for {chunk_ref.sha256}: "
-                            f"expected {chunk_ref.length}, got {len(chunk_bytes)}"
-                        )
+                for chunk_bytes in _iter_verified_entry_chunks(repo, entry):
                     handle.write(chunk_bytes)
                     file_hash.update(chunk_bytes)
                     written += len(chunk_bytes)
@@ -420,3 +433,81 @@ def restore_snapshot(
         restored_bytes += written
 
     return {"files_restored": restored_files, "bytes_restored": restored_bytes}
+
+
+def _iter_verified_entry_chunks(repo: CasRepository, entry: FileEntry) -> Iterator[bytes]:
+    """Yield and verify each chunk of a FileEntry against its expected length and SHA-256."""
+    for chunk_ref in entry.chunks:
+        chunk_bytes = repo.read_chunk(chunk_ref.sha256)
+        if len(chunk_bytes) != chunk_ref.length:
+            raise CorruptDataError(
+                f"Chunk length mismatch for {chunk_ref.sha256}: "
+                f"expected {chunk_ref.length}, got {len(chunk_bytes)}"
+            )
+        yield chunk_bytes
+
+
+def _resolve_snapshot_file_entry(
+    repo: CasRepository,
+    snapshot_id: str,
+    rel_path: str,
+) -> FileEntry:
+    validate_relative_path(rel_path)
+    manifest = load_snapshot(repo, snapshot_id, verify_checksum=True)
+    entry = next((item for item in manifest.files if item.path == rel_path), None)
+    if entry is None:
+        raise SnapshotNotFoundError(f"File not found in snapshot {manifest.id}: {rel_path}")
+    return entry
+
+
+def verify_snapshot_file_entry(repo: CasRepository, entry: FileEntry) -> None:
+    """Verify every chunk and assembled SHA-256/size in O(MAX_CHUNK_SIZE) memory."""
+    total_size = 0
+    file_hash = hashlib.sha256()
+    for chunk_bytes in _iter_verified_entry_chunks(repo, entry):
+        total_size += len(chunk_bytes)
+        file_hash.update(chunk_bytes)
+
+    if total_size != entry.size or file_hash.hexdigest() != entry.sha256:
+        raise CorruptDataError(
+            f"File checksum/size mismatch for {entry.path}: expected {entry.sha256} ({entry.size}B)"
+        )
+
+
+def iter_snapshot_file_chunks(
+    repo: CasRepository,
+    snapshot_id: str,
+    rel_path: str,
+) -> tuple[FileEntry, Iterator[bytes]]:
+    """Verify a snapshot file in O(MAX_CHUNK_SIZE) memory and return (entry, chunk_iterator)."""
+    with repo.lock(exclusive=False):
+        entry = _resolve_snapshot_file_entry(repo, snapshot_id, rel_path)
+        verify_snapshot_file_entry(repo, entry)
+
+    def _stream() -> Iterator[bytes]:
+        with repo.lock(exclusive=False):
+            yield from _iter_verified_entry_chunks(repo, entry)
+
+    return entry, _stream()
+
+
+def read_snapshot_file_bytes(
+    repo: CasRepository,
+    snapshot_id: str,
+    rel_path: str,
+) -> bytes:
+    """Read and integrity-verify a single file's bytes from a snapshot."""
+    with repo.lock(exclusive=False):
+        entry = _resolve_snapshot_file_entry(repo, snapshot_id, rel_path)
+        buf = bytearray()
+        file_hash = hashlib.sha256()
+        for chunk_bytes in _iter_verified_entry_chunks(repo, entry):
+            buf.extend(chunk_bytes)
+            file_hash.update(chunk_bytes)
+
+        if len(buf) != entry.size or file_hash.hexdigest() != entry.sha256:
+            raise CorruptDataError(
+                f"File checksum/size mismatch for {entry.path}: "
+                f"expected {entry.sha256} ({entry.size}B)"
+            )
+        return bytes(buf)

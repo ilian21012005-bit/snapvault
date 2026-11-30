@@ -6,12 +6,14 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import re
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from urllib.parse import quote
 
 _SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _SRC not in sys.path:
@@ -19,8 +21,14 @@ if _SRC not in sys.path:
 
 from snapvault.cas import CasRepository
 from snapvault.cli import main as cli_main
-from snapvault.models import RepositoryError
+from snapvault.models import PathValidationError, RepositoryError
+from snapvault.snapshot import create_snapshot
 from snapvault.web import CSP_HEADER, create_server
+from snapvault.web_utils import (
+    format_host_for_url,
+    parse_exclude_patterns,
+    sanitize_download_filename,
+)
 
 
 def _http_request(
@@ -284,3 +292,375 @@ class TestCliAndWeb(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_cli_backup_exclude_and_doctor(self) -> None:
+        code, _, _ = self._run_cli(["init", "--repo", str(self.repo_dir), "--json"])
+        self.assertEqual(code, 0)
+
+        (self.src_dir / "skip.tmp").write_text("temp", encoding="utf-8")
+        (self.src_dir / "ignored_dir").mkdir()
+        (self.src_dir / "ignored_dir/secret.txt").write_text("skip dir", encoding="utf-8")
+
+        code, out, _ = self._run_cli(
+            [
+                "backup",
+                "--repo",
+                str(self.repo_dir),
+                "--source",
+                str(self.src_dir),
+                "--exclude",
+                "*.tmp",
+                "--exclude",
+                "ignored_dir/",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0)
+        snap = json.loads(out)["snapshot"]
+        self.assertEqual([f["path"] for f in snap["files"]], ["hello.txt"])
+
+        code, out, _ = self._run_cli(["doctor", "--repo", str(self.repo_dir), "--json"])
+        self.assertEqual(code, 0)
+        doc = json.loads(out)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["snapshot_count"], 1)
+        self.assertEqual(doc["orphaned_chunk_count"], 0)
+
+        # Introduce permission drift -> doctor exits 1
+        os.chmod(self.repo_dir / "config.json", 0o644)
+        code, out, _ = self._run_cli(["doctor", "--repo", str(self.repo_dir), "--json"])
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(out)["ok"])
+
+    def test_web_single_file_download_and_error_codes(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        nested = self.src_dir / "nested"
+        nested.mkdir()
+        (nested / "notes.txt").write_bytes(b"line1\nline2\n\x00binary")
+        snap = create_snapshot(repo, self.src_dir)
+
+        server, token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="download-token-123456",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        try:
+            # Unauthenticated -> 401
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/{snap.id}/file?path={quote('nested/notes.txt')}",
+            )
+            self.assertEqual(status, 401)
+
+            auth_hdrs = {"Authorization": f"Bearer {token}"}
+            # Valid download -> 200 raw bytes + security headers
+            status, hdrs, raw = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/{snap.id}/file?path={quote('nested/notes.txt')}",
+                headers=auth_hdrs,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(raw, b"line1\nline2\n\x00binary")
+            self.assertEqual(hdrs.get("content-type"), "application/octet-stream")
+            self.assertEqual(hdrs.get("content-disposition"), 'attachment; filename="notes.txt"')
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+            # Path traversal / invalid path / empty path -> 400
+            for evil in ("../etc/passwd", "/etc/passwd", "a\\b.txt", ""):
+                status, _, _ = _http_request(
+                    port,
+                    "GET",
+                    f"/api/snapshots/{snap.id}/file?path={quote(evil)}",
+                    headers=auth_hdrs,
+                )
+                self.assertEqual(status, 400, f"Expected 400 for {evil!r}")
+
+            # Missing file or snapshot -> 404
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/{snap.id}/file?path={quote('nested/absent.txt')}",
+                headers=auth_hdrs,
+            )
+            self.assertEqual(status, 404)
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/no-such-snap/file?path={quote('nested/notes.txt')}",
+                headers=auth_hdrs,
+            )
+            self.assertEqual(status, 404)
+
+            # Corrupt chunk on disk -> 409
+            notes_entry = next(f for f in snap.files if f.path == "nested/notes.txt")
+            cpath = repo.chunk_path(notes_entry.chunks[0].sha256)
+            corrupt = bytearray(cpath.read_bytes())
+            corrupt[-1] ^= 0xFF
+            cpath.write_bytes(bytes(corrupt))
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/{snap.id}/file?path={quote('nested/notes.txt')}",
+                headers=auth_hdrs,
+            )
+            self.assertEqual(status, 409)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_download_filename_sanitization_and_crlf_guard(self) -> None:
+        self.assertEqual(
+            sanitize_download_filename('dir/evil"\r\nX-Inject: 1;foo.txt'),
+            "evilX-Inject: 1foo.txt",
+        )
+        self.assertEqual(sanitize_download_filename("nested/résumé.pdf"), "rsum.pdf")
+        self.assertEqual(sanitize_download_filename(".."), "download.bin")
+
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / 'bad"name;test.txt').write_text("safe content", encoding="utf-8")
+        snap = create_snapshot(repo, self.src_dir)
+
+        server, token = create_server(
+            repo, host="127.0.0.1", port=0, auth_token="sanitize-token-123"
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            status, hdrs, raw = _http_request(
+                port,
+                "GET",
+                f"/api/snapshots/{snap.id}/file?path={quote('bad"name;test.txt')}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(raw, b"safe content")
+            disp = hdrs.get("content-disposition", "")
+            self.assertEqual(disp, 'attachment; filename="badnametest.txt"')
+            self.assertNotIn("\r", disp)
+            self.assertNotIn("\n", disp)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_web_backup_exclude_patterns_and_validation(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "drop.tmp").write_text("ignore", encoding="utf-8")
+        server, token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="exclude-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            status, _, raw = _http_request(
+                port,
+                "POST",
+                "/api/backup",
+                headers=hdrs,
+                body=json.dumps({"exclude_patterns": [" *.tmp "]}).encode("utf-8"),
+            )
+            self.assertEqual(status, 201)
+            self.assertEqual(json.loads(raw)["file_count"], 1)
+
+            invalid_payloads = [
+                {"exclude_patterns": "*.tmp"},
+                {"exclude_patterns": [123]},
+                {"exclude_patterns": ["   "]},
+                {"exclude_patterns": ["x" * 201]},
+                {"exclude_patterns": [f"p{i}" for i in range(101)]},
+            ]
+            for payload in invalid_payloads:
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/backup",
+                    headers=hdrs,
+                    body=json.dumps(payload).encode("utf-8"),
+                )
+                self.assertEqual(status, 400, f"Expected 400 for {payload!r}")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_web_static_ui_v02_controls(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        server, _ = create_server(repo, host="127.0.0.1", port=0, auth_token="ui-token-12345")
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            status, _, raw_html = _http_request(port, "GET", "/")
+            self.assertEqual(status, 200)
+            html = raw_html.decode("utf-8")
+            self.assertIn('id="backup-exclude"', html)
+            self.assertIn('id="explorer-count-badge"', html)
+            self.assertIn('<th class="num">Action</th>', html)
+
+            status, _, raw_js = _http_request(port, "GET", "/app.js")
+            self.assertEqual(status, 200)
+            js = raw_js.decode("utf-8")
+            self.assertNotIn("innerHTML", js)
+            self.assertIn("downloadSnapshotFile", js)
+            self.assertIn("handleGlobalKeydown", js)
+            self.assertIn("prune-preview-btn", js)
+            self.assertIn("URL.revokeObjectURL", js)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_web_non_ascii_auth_and_nul_exclude_patterns(self) -> None:
+        with self.assertRaises(PathValidationError):
+            parse_exclude_patterns(["bad\x00.tmp"])
+
+        repo = CasRepository.init(self.repo_dir)
+        server, token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="ascii-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # Non-ASCII Bearer token -> clean 401 (no TypeError crash)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.putrequest("GET", "/api/stats")
+                conn.putheader("Authorization", "Bearer café-token".encode("latin-1"))
+                conn.endheaders()
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 401)
+            finally:
+                conn.close()
+
+            # Non-ASCII JSON login token -> clean 401 (no TypeError crash)
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/session",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"token": "héllo🔒"}).encode("utf-8"),
+            )
+            self.assertEqual(status, 401)
+
+            # NUL byte in exclude_patterns -> 400
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/backup",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+                body=json.dumps({"exclude_patterns": ["foo\x00bar"]}).encode("utf-8"),
+            )
+            self.assertEqual(status, 400)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_web_streaming_download_content_length_and_ipv6_csrf(self) -> None:
+        self.assertEqual(format_host_for_url("::1"), "[::1]")
+        self.assertEqual(format_host_for_url("[::1]"), "[::1]")
+        self.assertEqual(format_host_for_url("127.0.0.1"), "127.0.0.1")
+
+        repo = CasRepository.init(self.repo_dir)
+        big_payload = os.urandom(900_000)
+        (self.src_dir / "stream.bin").write_bytes(big_payload)
+        snap = create_snapshot(repo, self.src_dir)
+
+        server, token = create_server(
+            repo,
+            host="::1",
+            port=0,
+            auth_token="ipv6-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # Valid IPv6 streaming download with exact Content-Length
+            conn = http.client.HTTPConnection("::1", port, timeout=5)
+            try:
+                conn.request(
+                    "GET",
+                    f"/api/snapshots/{snap.id}/file?path=stream.bin",
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.getheader("Content-Length"), str(len(big_payload)))
+                self.assertEqual(body, big_payload)
+
+                # Same-origin IPv6 POST allowed
+                conn.request(
+                    "POST",
+                    "/api/verify",
+                    body=b"{}",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "Origin": f"http://[::1]:{port}",
+                    },
+                )
+                resp2 = conn.getresponse()
+                resp2.read()
+                self.assertEqual(resp2.status, 200)
+
+                # Cross-port IPv6 POST Origin rejected with 403
+                conn.request(
+                    "POST",
+                    "/api/verify",
+                    body=b"{}",
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json",
+                        "Origin": f"http://[::1]:{port + 1}",
+                    },
+                )
+                resp3 = conn.getresponse()
+                resp3.read()
+                self.assertEqual(resp3.status, 403)
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cli_doctor_handles_damaged_symlink_and_missing_repo(self) -> None:
+        # Missing repo path -> clean error exit 1
+        code, _, err = self._run_cli(["doctor", "--repo", str(self.root / "absent"), "--json"])
+        self.assertEqual(code, 1)
+        self.assertIn("does not exist", err)
+
+        CasRepository.init(self.repo_dir)
+        # Symlinked --repo flagged by doctor CLI
+        sym_repo = self.root / "vault_link"
+        sym_repo.symlink_to(self.repo_dir)
+        code, out, _ = self._run_cli(["doctor", "--repo", str(sym_repo), "--json"])
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            any("root directory must not be a symlink" in i for i in json.loads(out)["issues"])
+        )
+
+        # Damaged repo (missing config.json) still produces DoctorReport JSON
+        (self.repo_dir / "config.json").unlink()
+        code, out, _ = self._run_cli(["doctor", "--repo", str(self.repo_dir), "--json"])
+        self.assertEqual(code, 1)
+        doc = json.loads(out)
+        self.assertFalse(doc["ok"])
+        self.assertTrue(any("config.json" in i for i in doc["issues"]))

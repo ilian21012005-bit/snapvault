@@ -1,13 +1,14 @@
 [build-system]
-requires = ["hatchling>=1.25.0"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "snapvault"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency local-first Content-Addressable Storage (CAS) backup engine with immutable snapshots, anti-bitrot verification, GFS retention, CLI, and Web Dashboard."
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 authors = [
   { name = "SnapVault Contributors" },
@@ -28,14 +29,16 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/ilian21012005-bit/snapvault"
+Repository = "https://github.com/ilian21012005-bit/snapvault"
+Issues = "https://github.com/ilian21012005-bit/snapvault/issues"
+
 [project.scripts]
 snapvault = "snapvault.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/snapvault"]
-
-[tool.hatch.build.targets.wheel.force-include]
-"src/snapvault/static" = "snapvault/static"
 
 [tool.ruff]
 target-version = "py312"

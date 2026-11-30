@@ -192,7 +192,8 @@ body {
 }
 
 input,
-select {
+select,
+textarea {
   width: 100%;
   padding: 8px 10px;
   font-family: inherit;
@@ -201,6 +202,10 @@ select {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
+}
+
+textarea {
+  resize: vertical;
 }
 
 .btn {
@@ -243,6 +248,11 @@ select {
 .btn-danger {
   background: var(--danger-solid);
   color: var(--danger-solid-fg);
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
 }
 
 .kpi-grid {
@@ -448,6 +458,13 @@ select {
 .meta-id {
   font-weight: 700;
   word-break: break-all;
+}
+
+.explorer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .search-box {

@@ -12,17 +12,25 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
-      - name: Install ruff and ty
-        run: python3 -m pip install --no-cache-dir ruff ty
+      - name: Install ruff, ty, and build
+        run: python3 -m pip install --no-cache-dir ruff ty build
+
+      - name: Check formatting with ruff
+        run: ruff format --check src tests
 
       - name: Run ruff lint
         run: ruff check .
@@ -35,7 +43,20 @@ jobs:
           PYTHONPATH: src
         run: python3 -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Build package
+      - name: Build package and verify wheel contents
         run: |
-          python3 -m pip install --no-cache-dir build
           python3 -m build
+          python3 -c 'import glob, zipfile; whl = glob.glob("dist/*.whl")[0]; names = zipfile.ZipFile(whl).namelist(); count = names.count("snapvault/static/app.js"); assert count == 1, f"Expected 1 app.js entry in wheel, found {count}"; print("Verified wheel:", whl)'
+
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -17,13 +17,24 @@ if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
 from snapvault.cas import MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, CasRepository, iter_chunks_from_stream
-from snapvault.models import CorruptDataError, PathValidationError, RestoreConflictError
+from snapvault.ignore import _glob_to_regex
+from snapvault.models import (
+    CorruptDataError,
+    PathValidationError,
+    RepositoryError,
+    RestoreConflictError,
+    SnapshotNotFoundError,
+)
 from snapvault.snapshot import (
+    _is_ignored,
+    _load_ignore_patterns,
     compute_root_checksum,
     create_snapshot,
     diff_snapshots,
+    iter_snapshot_file_chunks,
     list_snapshots,
     load_snapshot,
+    read_snapshot_file_bytes,
     restore_snapshot,
 )
 
@@ -192,3 +203,137 @@ class TestCasAndSnapshot(unittest.TestCase):
         manifest_path.write_text("{not-json", encoding="utf-8")
         with self.assertRaises(CorruptDataError):
             list_snapshots(repo)
+
+    def test_ignore_pattern_matching_rules(self) -> None:
+        (self.src_dir / ".snapvaultignore").write_text(
+            "\n# comment line\n\n*.tmp\n__pycache__/\ndist/**\nfoo/*.log\n",
+            encoding="utf-8",
+        )
+        patterns = _load_ignore_patterns(self.src_dir, extra_patterns=[" *.bak ", ""])
+        self.assertEqual(patterns, ["*.tmp", "__pycache__/", "dist/**", "foo/*.log", "*.bak"])
+
+        self.assertTrue(_is_ignored("note.tmp", False, patterns))
+        self.assertTrue(_is_ignored("sub/note.tmp", False, patterns))
+        self.assertTrue(_is_ignored("sub/old.bak", False, patterns))
+        self.assertTrue(_is_ignored("__pycache__", True, patterns))
+        self.assertTrue(_is_ignored("pkg/__pycache__/mod.pyc", False, patterns))
+        self.assertFalse(_is_ignored("__pycache__", False, patterns))
+        self.assertTrue(_is_ignored("dist/bundle.js", False, patterns))
+        self.assertTrue(_is_ignored("dist/assets/logo.png", False, patterns))
+        self.assertTrue(_is_ignored("foo/app.log", False, patterns))
+        self.assertFalse(_is_ignored("foo/nested/app.log", False, patterns))
+        self.assertFalse(_is_ignored("src/main.py", False, patterns))
+
+    def test_snapshot_respects_snapvaultignore_and_excludes(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / ".snapvaultignore").write_text(
+            "# ignore build & temps\n*.tmp\n__pycache__/\ndist/**\nfoo/*.log\n",
+            encoding="utf-8",
+        )
+        (self.src_dir / "keep.txt").write_text("keep me", encoding="utf-8")
+        (self.src_dir / "skip.tmp").write_text("temp", encoding="utf-8")
+        (self.src_dir / "extra.bak").write_text("backup", encoding="utf-8")
+        (self.src_dir / "__pycache__").mkdir()
+        (self.src_dir / "__pycache__/mod.cpython-312.pyc").write_bytes(b"\x00\x01")
+        (self.src_dir / "dist").mkdir()
+        (self.src_dir / "dist/app.js").write_text("console.log(1);", encoding="utf-8")
+        (self.src_dir / "foo").mkdir()
+        (self.src_dir / "foo/app.log").write_text("log", encoding="utf-8")
+        (self.src_dir / "foo/sub").mkdir()
+        (self.src_dir / "foo/sub/nested.log").write_text("kept nested log", encoding="utf-8")
+
+        snap = create_snapshot(repo, self.src_dir, exclude_patterns=["*.bak"])
+        paths = {f.path for f in snap.files}
+        self.assertEqual(paths, {".snapvaultignore", "foo/sub/nested.log", "keep.txt"})
+
+    def test_snapvaultignore_symlink_guard(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        outside_ignore = self.root / "outside_ignore"
+        outside_ignore.write_text("*.txt\n", encoding="utf-8")
+        (self.src_dir / ".snapvaultignore").symlink_to(outside_ignore)
+        (self.src_dir / "keep.txt").write_text("must not be ignored", encoding="utf-8")
+
+        self.assertEqual(_load_ignore_patterns(self.src_dir), [])
+        snap = create_snapshot(repo, self.src_dir)
+        self.assertEqual([f.path for f in snap.files], ["keep.txt"])
+
+    def test_read_snapshot_file_bytes_and_errors(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        payload = _pseudo_random_bytes(b"single-file", 250_000)
+        (self.src_dir / "docs").mkdir()
+        (self.src_dir / "docs/blob.bin").write_bytes(payload)
+        snap = create_snapshot(repo, self.src_dir)
+
+        fetched = read_snapshot_file_bytes(repo, snap.id, "docs/blob.bin")
+        self.assertEqual(fetched, payload)
+
+        with self.assertRaises(SnapshotNotFoundError):
+            read_snapshot_file_bytes(repo, snap.id, "docs/missing.bin")
+        with self.assertRaises(SnapshotNotFoundError):
+            read_snapshot_file_bytes(repo, "missing-snap-id", "docs/blob.bin")
+        for bad_path in ("../secret.txt", "/etc/passwd", "docs\\blob.bin", ""):
+            with self.assertRaises(PathValidationError):
+                read_snapshot_file_bytes(repo, snap.id, bad_path)
+
+        # Corrupt one chunk and ensure CorruptDataError is raised
+        chunk_sha = snap.files[0].chunks[0].sha256
+        chunk_file = repo.chunk_path(chunk_sha)
+        raw_chunk = bytearray(chunk_file.read_bytes())
+        raw_chunk[-1] ^= 0xFF
+        chunk_file.write_bytes(bytes(raw_chunk))
+        with self.assertRaises(CorruptDataError):
+            read_snapshot_file_bytes(repo, snap.id, "docs/blob.bin")
+
+    def test_ignore_malformed_char_classes_redos_bom_size_and_negation(self) -> None:
+        # Malformed character classes must never raise re.error
+        for pat in ("[]", "[!]", "[", "[z-a]", "[\\]", "[[a]", "[^]"):
+            compiled = _glob_to_regex(pat)
+            self.assertIsNotNone(compiled)
+            self.assertFalse(_is_ignored("normal.txt", False, [pat]))
+
+        self.assertTrue(_is_ignored("a/b/c.tmp", False, ["**/**/**/*.tmp"]))
+        self.assertTrue(_is_ignored("x.txt", False, ["*" * 40]))
+        with self.assertRaises(PathValidationError):
+            _glob_to_regex("*a" * 20)
+        # Pathological wildcard chain in is_ignored completes rapidly via linear NFA
+        self.assertFalse(_is_ignored("a" * 80 + "!", False, ["*a" * 25]))
+
+        # Ordered '!' negation & directory-prune avoidance in create_snapshot
+        repo = CasRepository.init(self.repo_dir)
+        # Write .snapvaultignore with UTF-8 BOM
+        (self.src_dir / ".snapvaultignore").write_bytes(
+            b"\xef\xbb\xbf*.log\n!important.log\nimportant.log\n!keep.log\nbuild/\n!build/keep.txt\n"
+        )
+        (self.src_dir / "drop.log").write_text("drop", encoding="utf-8")
+        (self.src_dir / "important.log").write_text("re-ignored", encoding="utf-8")
+        (self.src_dir / "keep.log").write_text("kept", encoding="utf-8")
+        (self.src_dir / "build").mkdir()
+        (self.src_dir / "build/keep.txt").write_text("kept in build", encoding="utf-8")
+        (self.src_dir / "build/drop.txt").write_text("dropped in build", encoding="utf-8")
+
+        snap = create_snapshot(repo, self.src_dir)
+        paths = {f.path for f in snap.files}
+        self.assertEqual(paths, {".snapvaultignore", "build/keep.txt", "keep.log"})
+
+        # Oversized .snapvaultignore (> 1 MiB) rejected cleanly
+        (self.src_dir / ".snapvaultignore").write_bytes(b"a\n" * (600 * 1024))
+        with self.assertRaises(RepositoryError):
+            _load_ignore_patterns(self.src_dir)
+
+    def test_iter_snapshot_file_chunks_verifies_before_streaming(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        payload = _pseudo_random_bytes(b"stream-multi", 1024 * 1024)
+        (self.src_dir / "large.bin").write_bytes(payload)
+        snap = create_snapshot(repo, self.src_dir)
+
+        entry, chunk_iter = iter_snapshot_file_chunks(repo, snap.id, "large.bin")
+        self.assertEqual(entry.size, len(payload))
+        self.assertEqual(b"".join(chunk_iter), payload)
+
+        # Corrupt second chunk (or first) -> raises CorruptDataError immediately in Pass 1
+        cpath = repo.chunk_path(entry.chunks[-1].sha256)
+        corrupted = bytearray(cpath.read_bytes())
+        corrupted[-1] ^= 0xFF
+        cpath.write_bytes(bytes(corrupted))
+        with self.assertRaises(CorruptDataError):
+            iter_snapshot_file_chunks(repo, snap.id, "large.bin")

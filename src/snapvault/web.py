@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import secrets
+import socket
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,8 +26,21 @@ from snapvault.models import (
     validate_snapshot_id,
 )
 from snapvault.retention import prune_repo
-from snapvault.snapshot import create_snapshot, diff_snapshots, list_snapshots, load_snapshot
+from snapvault.snapshot import (
+    create_snapshot,
+    diff_snapshots,
+    iter_snapshot_file_chunks,
+    list_snapshots,
+    load_snapshot,
+)
 from snapvault.verify import verify_repo
+from snapvault.web_utils import (
+    format_host_for_url,
+    is_loopback_host,
+    parse_exclude_patterns,
+    parse_non_neg_int,
+    sanitize_download_filename,
+)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _MAX_BODY_BYTES = 1024 * 1024
@@ -47,15 +60,9 @@ _STATIC_FILES: dict[str, tuple[str, str]] = {
 }
 
 
-def is_loopback_host(host: str) -> bool:
-    """Return True only if host is a loopback address or 'localhost'."""
-    normalized = host.strip().lower()
-    if normalized == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(normalized).is_loopback
-    except ValueError:
-        return False
+def _constant_time_equal(a: str, b: str) -> bool:
+    """Compare two strings in constant time using UTF-8 encoded bytes."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
 class SnapVaultHTTPServer(ThreadingHTTPServer):
@@ -78,6 +85,8 @@ class SnapVaultHTTPServer(ThreadingHTTPServer):
             )
         if not auth_token:
             raise RepositoryError("Auth token must not be empty")
+        if ":" in host:
+            self.address_family = socket.AF_INET6
         self.repo = repo
         self.auth_token = auth_token
         self.default_source = default_source.resolve() if default_source else None
@@ -101,7 +110,7 @@ class SnapVaultHTTPServer(ThreadingHTTPServer):
             sessions_copy = list(self.sessions)
         matched = False
         for valid in sessions_copy:
-            if hmac.compare_digest(candidate, valid):
+            if _constant_time_equal(candidate, valid):
                 matched = True
         return matched
 
@@ -111,7 +120,7 @@ class SnapVaultHTTPServer(ThreadingHTTPServer):
             return
         with self.session_lock:
             for existing in list(self.sessions):
-                if hmac.compare_digest(candidate, existing):
+                if _constant_time_equal(candidate, existing):
                     self.sessions.discard(existing)
 
 
@@ -170,8 +179,25 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_download_stream(
+        self,
+        chunks: Iterator[bytes],
+        *,
+        size: int,
+        filename: str,
+    ) -> None:
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers(is_api=True)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(size))
+        self.end_headers()
+        for chunk in chunks:
+            self.wfile.write(chunk)
+
     def _check_post_csrf(self) -> bool:
-        expected = f"http://{self.app_server.server_address[0]}:{self.app_server.server_address[1]}"
+        host = format_host_for_url(str(self.app_server.server_address[0]))
+        expected = f"http://{host}:{self.app_server.server_address[1]}"
         host_hdr = (self.headers.get("Host") or "").strip().lower()
         allowed_origins = {expected.lower()}
         if host_hdr:
@@ -221,7 +247,7 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
 
     def _is_authenticated(self) -> bool:
         auth_header = self.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer ") and hmac.compare_digest(
+        if auth_header.startswith("Bearer ") and _constant_time_equal(
             auth_header[7:], self.app_server.auth_token
         ):
             return True
@@ -301,7 +327,21 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"snapshots": items})
             return
         if path.startswith("/api/snapshots/"):
-            snap_id = validate_snapshot_id(path[len("/api/snapshots/") :])
+            suffix = path[len("/api/snapshots/") :]
+            if suffix.endswith("/file"):
+                snap_id = validate_snapshot_id(suffix[: -len("/file")])
+                rel_path = (query.get("path") or [""])[0]
+                if not rel_path:
+                    raise PathValidationError("Query parameter 'path' is required")
+                with self.app_server.repo_lock, repo.lock(exclusive=False):
+                    entry, chunk_iter = iter_snapshot_file_chunks(repo, snap_id, rel_path)
+                    self._send_download_stream(
+                        chunk_iter,
+                        size=entry.size,
+                        filename=sanitize_download_filename(rel_path),
+                    )
+                return
+            snap_id = validate_snapshot_id(suffix)
             with self.app_server.repo_lock:
                 manifest = load_snapshot(repo, snap_id, verify_checksum=True)
             self._send_json(HTTPStatus.OK, manifest.to_dict())
@@ -337,7 +377,9 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
     def _handle_login(self) -> None:
         body = self._read_json_body()
         token = body.get("token")
-        if not isinstance(token, str) or not hmac.compare_digest(token, self.app_server.auth_token):
+        if not isinstance(token, str) or not _constant_time_equal(
+            token, self.app_server.auth_token
+        ):
             self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid access token"})
             return
         session_id = self.app_server.issue_session()
@@ -363,8 +405,11 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
                 raise PathValidationError("No source directory provided or configured")
             raw_label = body.get("label")
             label = raw_label.strip() if isinstance(raw_label, str) and raw_label.strip() else None
+            exclude_patterns = parse_exclude_patterns(body.get("exclude_patterns"))
             with self.app_server.repo_lock:
-                manifest = create_snapshot(repo, source_path, label=label)
+                manifest = create_snapshot(
+                    repo, source_path, label=label, exclude_patterns=exclude_patterns
+                )
             self._send_json(
                 HTTPStatus.CREATED,
                 {
@@ -380,22 +425,16 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/prune":
             policy = RetentionPolicy(
-                keep_last=_parse_non_neg_int(body.get("keep_last", 5), "keep_last"),
-                keep_daily=_parse_non_neg_int(body.get("keep_daily", 7), "keep_daily"),
-                keep_weekly=_parse_non_neg_int(body.get("keep_weekly", 4), "keep_weekly"),
-                keep_monthly=_parse_non_neg_int(body.get("keep_monthly", 6), "keep_monthly"),
+                keep_last=parse_non_neg_int(body.get("keep_last", 5), "keep_last"),
+                keep_daily=parse_non_neg_int(body.get("keep_daily", 7), "keep_daily"),
+                keep_weekly=parse_non_neg_int(body.get("keep_weekly", 4), "keep_weekly"),
+                keep_monthly=parse_non_neg_int(body.get("keep_monthly", 6), "keep_monthly"),
             )
             with self.app_server.repo_lock:
                 report = prune_repo(repo, policy, dry_run=bool(body.get("dry_run", True)))
             self._send_json(HTTPStatus.OK, report.to_dict())
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint"})
-
-
-def _parse_non_neg_int(value: Any, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise PathValidationError(f"{name} must be a non-negative integer")
-    return value
 
 
 def create_server(

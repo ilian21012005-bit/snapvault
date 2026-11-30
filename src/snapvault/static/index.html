@@ -106,6 +106,14 @@
                 <label for="backup-label">Label (optional)</label>
                 <input id="backup-label" type="text" placeholder="e.g. pre-deploy">
               </div>
+              <div class="field">
+                <label for="backup-exclude">Exclude Patterns (optional)</label>
+                <textarea
+                  id="backup-exclude"
+                  rows="2"
+                  placeholder="e.g. *.tmp, __pycache__/, dist/**"
+                ></textarea>
+              </div>
               <button type="submit" id="backup-submit" class="btn btn-primary">
                 Run Backup
               </button>
@@ -166,9 +174,12 @@
                   <div class="meta-id mono" id="exp-id"></div>
                   <div class="muted-text" id="exp-details"></div>
                 </div>
-                <div class="search-box">
-                  <label for="file-filter" class="sr-only">Filter files</label>
-                  <input id="file-filter" type="search" placeholder="Filter file path...">
+                <div class="explorer-controls">
+                  <span id="explorer-count-badge" class="badge badge-neutral tabular">0 / 0 files</span>
+                  <div class="search-box">
+                    <label for="file-filter" class="sr-only">Filter files</label>
+                    <input id="file-filter" type="search" placeholder="Filter file path... (press /)">
+                  </div>
                 </div>
               </div>
               <div class="table-wrap">
@@ -179,6 +190,7 @@
                       <th class="num">Size</th>
                       <th class="num">Chunks</th>
                       <th>SHA-256</th>
+                      <th class="num">Action</th>
                     </tr>
                   </thead>
                   <tbody id="explorer-tbody"></tbody>
