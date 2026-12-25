@@ -29,6 +29,8 @@ class DoctorReport:
     missing_chunk_count: int = 0
     unindexed_disk_chunks: int = 0
     dangling_db_chunks: int = 0
+    corrupt_chunk_count: int = 0
+    temp_file_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize doctor report to a JSON-compatible dictionary."""
@@ -39,6 +41,8 @@ class DoctorReport:
             "missing_chunk_count": self.missing_chunk_count,
             "unindexed_disk_chunks": self.unindexed_disk_chunks,
             "dangling_db_chunks": self.dangling_db_chunks,
+            "corrupt_chunk_count": self.corrupt_chunk_count,
+            "temp_file_count": self.temp_file_count,
             "format_version": self.format_version,
             "sqlite_integrity": self.sqlite_integrity,
             "issues": list(self.issues),
@@ -223,8 +227,32 @@ def _doctor_check_config(repo: CasRepository, issues: list[str]) -> int | None:
     return ver
 
 
-def _doctor_scan_chunks(repo: CasRepository, issues: list[str]) -> set[str]:
+def _doctor_scan_temp_files(repo: CasRepository, issues: list[str]) -> int:
+    """Detect leftover .tmp* staging files left behind by interrupted atomic writes."""
+    scan_dirs: list[Path] = []
+    if repo.root.is_dir() and not repo.raw_root.is_symlink():
+        scan_dirs.append(repo.root)
+    if repo.snapshots_dir.is_dir() and not repo.snapshots_dir.is_symlink():
+        scan_dirs.append(repo.snapshots_dir)
+    if repo.chunks_dir.is_dir() and not repo.chunks_dir.is_symlink():
+        scan_dirs.append(repo.chunks_dir)
+        for prefix_dir in sorted(repo.chunks_dir.iterdir()):
+            if prefix_dir.is_dir() and not prefix_dir.is_symlink():
+                scan_dirs.append(prefix_dir)
+
+    temp_files: list[Path] = []
+    for directory in scan_dirs:
+        for entry in sorted(directory.iterdir()):
+            if entry.name.startswith(".tmp"):
+                temp_files.append(entry)
+                rel = entry.relative_to(repo.root)
+                issues.append(f"Leftover temporary file from interrupted write: {rel}")
+    return len(temp_files)
+
+
+def _doctor_scan_chunks(repo: CasRepository, issues: list[str]) -> tuple[set[str], int]:
     disk_chunks: set[str] = set()
+    corrupt_chunk_count = 0
     for prefix_dir in sorted(repo.chunks_dir.iterdir()):
         if prefix_dir.is_symlink():
             issues.append(f"Chunk shard directory is a symlink: {prefix_dir}")
@@ -259,7 +287,12 @@ def _doctor_scan_chunks(repo: CasRepository, issues: list[str]) -> set[str]:
                 )
                 continue
             disk_chunks.add(stem)
-    return disk_chunks
+            try:
+                repo.read_chunk(stem)
+            except SnapVaultError as exc:
+                corrupt_chunk_count += 1
+                issues.append(str(exc))
+    return disk_chunks, corrupt_chunk_count
 
 
 def _doctor_scan_snapshots(repo: CasRepository, issues: list[str]) -> tuple[int, set[str]]:
@@ -331,10 +364,13 @@ def _run_doctor_locked(repo: CasRepository) -> DoctorReport:
             sqlite_integrity = f"error: {exc}"
             issues.append(f"SQLite error: {exc}")
 
-    disk_chunks = _doctor_scan_chunks(repo, issues) if chunks_ok else set()
+    disk_chunks, corrupt_chunk_count = (
+        _doctor_scan_chunks(repo, issues) if chunks_ok else (set(), 0)
+    )
     snapshot_count, referenced_chunks = (
         _doctor_scan_snapshots(repo, issues) if snaps_ok else (0, set())
     )
+    temp_file_count = _doctor_scan_temp_files(repo, issues)
 
     orphaned_chunk_count = len((disk_chunks | db_chunks) - referenced_chunks)
     if orphaned_chunk_count > 0:
@@ -367,6 +403,8 @@ def _run_doctor_locked(repo: CasRepository) -> DoctorReport:
         missing_chunk_count=missing_chunk_count,
         unindexed_disk_chunks=unindexed_disk_chunks,
         dangling_db_chunks=dangling_db_chunks,
+        corrupt_chunk_count=corrupt_chunk_count,
+        temp_file_count=temp_file_count,
         format_version=format_version,
         sqlite_integrity=sqlite_integrity,
         issues=tuple(issues),

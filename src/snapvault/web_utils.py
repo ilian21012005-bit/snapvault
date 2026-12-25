@@ -6,7 +6,7 @@ import ipaddress
 from pathlib import PurePosixPath
 from typing import Any
 
-from snapvault.models import PathValidationError
+from snapvault.models import PathValidationError, validate_snapshot_id
 
 _MAX_EXCLUDE_PATTERNS = 100
 _MAX_PATTERN_LEN = 200
@@ -92,3 +92,29 @@ def sanitize_download_filename(rel_path: str) -> str:
     if not cleaned or cleaned in (".", ".."):
         return "download.bin"
     return cleaned
+
+
+def _single_query_param(query: dict[str, list[str]], key: str) -> str:
+    values = query.get(key) or []
+    if len(values) > 1:
+        raise PathValidationError(f"Duplicate query parameter '{key}'")
+    return values[0] if values else ""
+
+
+def parse_diff_query(query: dict[str, list[str]]) -> tuple[str, str]:
+    """Extract and strictly validate snapshot IDs from ?from=&to= (or legacy ?a=&b=)."""
+    id_from = _single_query_param(query, "from")
+    id_to = _single_query_param(query, "to")
+    id_a = _single_query_param(query, "a")
+    id_b = _single_query_param(query, "b")
+
+    if id_from and id_a and id_from != id_a:
+        raise PathValidationError("Conflicting 'from' and 'a' query parameters")
+    if id_to and id_b and id_to != id_b:
+        raise PathValidationError("Conflicting 'to' and 'b' query parameters")
+
+    resolved_a = id_from or id_a
+    resolved_b = id_to or id_b
+    if not resolved_a or not resolved_b:
+        raise PathValidationError("Query parameters 'from' and 'to' are required")
+    return validate_snapshot_id(resolved_a), validate_snapshot_id(resolved_b)

@@ -362,6 +362,32 @@
     }
   }
 
+  function formatSignedBytes(delta) {
+    const num = Number(delta || 0);
+    if (Number.isNaN(num) || num === 0) return "0 B";
+    return `${num > 0 ? "+" : "-"}${formatBytes(Math.abs(num))}`;
+  }
+
+  function renderDiffChunkStats(chunkStats) {
+    const box = el("diff-chunk-stats");
+    if (!chunkStats) {
+      box.classList.add("hidden");
+      return;
+    }
+    const pct = Number(chunkStats.reuse_pct || 0);
+    el("diff-chunk-label").textContent =
+      `Chunks reused: ${chunkStats.reused_chunks} / ${chunkStats.chunks_b} ` +
+      `(${formatBytes(chunkStats.reused_bytes)} shared)`;
+    el("diff-chunk-pct").textContent = `${pct.toFixed(1)}% reused`;
+    const bar = el("diff-reuse-bar");
+    bar.value = Math.max(0, Math.min(100, pct));
+    el("diff-chunk-meta").textContent =
+      `+${chunkStats.unique_b_chunks} new (${formatBytes(chunkStats.unique_b_bytes)}) · ` +
+      `-${chunkStats.unique_a_chunks} removed (${formatBytes(chunkStats.unique_a_bytes)}) · ` +
+      `${chunkStats.total_unique_chunks} total unique chunks`;
+    box.classList.remove("hidden");
+  }
+
   async function handleDiff(event) {
     event.preventDefault();
     const idA = el("diff-a").value;
@@ -375,14 +401,18 @@
 
     try {
       const diff = await apiFetch(
-        `/api/diff?a=${encodeURIComponent(idA)}&b=${encodeURIComponent(idB)}`
+        `/api/diff?from=${encodeURIComponent(idA)}&to=${encodeURIComponent(idB)}`
       );
       const summary = el("diff-summary");
+      const totalDelta = Number(diff.size_delta || 0);
+      const deltaBadgeClass =
+        totalDelta > 0 ? "badge-success" : totalDelta < 0 ? "badge-danger" : "badge-neutral";
       const chips = [
         ["badge-success", `+${diff.added.length} Added`],
         ["badge-warning", `~${diff.modified.length} Modified`],
         ["badge-danger", `-${diff.removed.length} Removed`],
         ["badge-neutral", `${diff.unchanged_count} Unchanged`],
+        [deltaBadgeClass, `Delta ${formatSignedBytes(totalDelta)}`],
       ].map(([cls, txt]) => {
         const span = document.createElement("span");
         span.className = `badge ${cls} tabular`;
@@ -390,13 +420,14 @@
         return span;
       });
       summary.replaceChildren(...chips);
+      renderDiffChunkStats(diff.chunk_stats || null);
 
       const allChanges = [...diff.added, ...diff.modified, ...diff.removed];
       const tbody = el("diff-tbody");
       if (allChanges.length === 0) {
         const tr = document.createElement("tr");
         const td = document.createElement("td");
-        td.colSpan = 4;
+        td.colSpan = 5;
         td.className = "muted-text";
         td.textContent = "No differences between selected snapshots.";
         tr.appendChild(td);
@@ -428,7 +459,20 @@
           tdNew.className = "num";
           tdNew.textContent = item.new_size === null ? "—" : formatBytes(item.new_size);
 
-          tr.append(tdStatus, tdPath, tdOld, tdNew);
+          const deltaVal =
+            item.size_delta !== undefined
+              ? Number(item.size_delta)
+              : Number(item.new_size || 0) - Number(item.old_size || 0);
+          const tdDelta = document.createElement("td");
+          tdDelta.className =
+            deltaVal > 0
+              ? "num delta-pos"
+              : deltaVal < 0
+                ? "num delta-neg"
+                : "num delta-zero";
+          tdDelta.textContent = formatSignedBytes(deltaVal);
+
+          tr.append(tdStatus, tdPath, tdOld, tdNew, tdDelta);
           return tr;
         });
         tbody.replaceChildren(...rows);

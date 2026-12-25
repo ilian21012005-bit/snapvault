@@ -40,6 +40,7 @@ from snapvault.web_utils import (
     allowed_loopback_hosts,
     is_loopback_host,
     parse_bool,
+    parse_diff_query,
     parse_exclude_patterns,
     parse_non_neg_int,
     sanitize_download_filename,
@@ -411,9 +412,7 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, manifest.to_dict())
             return
         if path == "/api/diff":
-            id_a, id_b = (query.get("a") or [""])[0], (query.get("b") or [""])[0]
-            if not id_a or not id_b:
-                raise PathValidationError("Query parameters 'a' and 'b' are required")
+            id_a, id_b = parse_diff_query(query)
             with self.app_server.repo_lock:
                 diff = diff_snapshots(repo, id_a, id_b)
             self._send_json(HTTPStatus.OK, diff.to_dict())
