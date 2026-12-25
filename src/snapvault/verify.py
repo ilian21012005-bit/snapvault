@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import stat
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from snapvault.cas import FORMAT_VERSION, CasRepository
-from snapvault.models import CorruptDataError, SnapVaultError, VerifyReport
+from snapvault.models import SHA256_HEX_RE, CorruptDataError, SnapVaultError, VerifyReport
 from snapvault.snapshot import load_snapshot
 
 
@@ -57,10 +58,25 @@ def _verify_repo_locked(repo: CasRepository) -> VerifyReport:
     disk_chunks: set[str] = set()
     if repo.chunks_dir.is_dir():
         for prefix_dir in sorted(repo.chunks_dir.iterdir()):
+            if prefix_dir.is_symlink():
+                errors.append(f"Chunk shard directory is a symlink: {prefix_dir}")
+                continue
             if not prefix_dir.is_dir():
                 continue
             for chunk_file in sorted(prefix_dir.glob("*.zlib")):
-                disk_chunks.add(chunk_file.stem)
+                if chunk_file.is_symlink():
+                    errors.append(f"Chunk file is a symlink: {chunk_file}")
+                    continue
+                stem = chunk_file.stem
+                if not SHA256_HEX_RE.fullmatch(stem):
+                    errors.append(f"Invalid chunk filename on disk: {chunk_file.name}")
+                    continue
+                if prefix_dir.name != stem[:2]:
+                    errors.append(
+                        f"Chunk {stem} stored in wrong shard directory {prefix_dir.name!r}"
+                    )
+                    continue
+                disk_chunks.add(stem)
 
     db_chunks = {sha for sha, _, _ in repo.all_chunk_records()}
     all_chunk_shas = sorted(disk_chunks | db_chunks)
@@ -154,9 +170,10 @@ def _check_mode_and_symlink(
         kind = "directory" if expect_dir else "file"
         issues.append(f"Missing {kind} {label}: {path}")
         return False
-    actual_mode = stat.S_IMODE(path.stat().st_mode)
-    if actual_mode != expected_mode:
-        issues.append(f"{label} has mode {oct(actual_mode)}, expected {oct(expected_mode)}")
+    if os.name == "posix":
+        actual_mode = stat.S_IMODE(path.stat().st_mode)
+        if actual_mode != expected_mode:
+            issues.append(f"{label} has mode {oct(actual_mode)}, expected {oct(expected_mode)}")
     return True
 
 
@@ -214,23 +231,34 @@ def _doctor_scan_chunks(repo: CasRepository, issues: list[str]) -> set[str]:
             continue
         if not prefix_dir.is_dir():
             continue
-        shard_mode = stat.S_IMODE(prefix_dir.stat().st_mode)
-        if shard_mode != 0o700:
-            issues.append(
-                f"Chunk shard directory {prefix_dir.name} has mode {oct(shard_mode)}, "
-                f"expected {oct(0o700)}"
-            )
+        if os.name == "posix":
+            shard_mode = stat.S_IMODE(prefix_dir.stat().st_mode)
+            if shard_mode != 0o700:
+                issues.append(
+                    f"Chunk shard directory {prefix_dir.name} has mode {oct(shard_mode)}, "
+                    f"expected {oct(0o700)}"
+                )
         for chunk_file in sorted(prefix_dir.glob("*.zlib")):
             if chunk_file.is_symlink():
                 issues.append(f"Chunk file is a symlink: {chunk_file}")
                 continue
-            chunk_mode = stat.S_IMODE(chunk_file.stat().st_mode)
-            if chunk_mode != 0o600:
+            if os.name == "posix":
+                chunk_mode = stat.S_IMODE(chunk_file.stat().st_mode)
+                if chunk_mode != 0o600:
+                    issues.append(
+                        f"Chunk file {chunk_file.name} has mode {oct(chunk_mode)}, "
+                        f"expected {oct(0o600)}"
+                    )
+            stem = chunk_file.stem
+            if not SHA256_HEX_RE.fullmatch(stem):
+                issues.append(f"Invalid chunk filename on disk: {chunk_file.name}")
+                continue
+            if prefix_dir.name != stem[:2]:
                 issues.append(
-                    f"Chunk file {chunk_file.name} has mode {oct(chunk_mode)}, "
-                    f"expected {oct(0o600)}"
+                    f"Chunk file {chunk_file.name} in wrong shard directory {prefix_dir.name!r}"
                 )
-            disk_chunks.add(chunk_file.stem)
+                continue
+            disk_chunks.add(stem)
     return disk_chunks
 
 
@@ -241,12 +269,13 @@ def _doctor_scan_snapshots(repo: CasRepository, issues: list[str]) -> tuple[int,
         if manifest_file.is_symlink():
             issues.append(f"Snapshot manifest is a symlink: {manifest_file}")
             continue
-        manifest_mode = stat.S_IMODE(manifest_file.stat().st_mode)
-        if manifest_mode != 0o600:
-            issues.append(
-                f"Snapshot manifest {manifest_file.name} has mode {oct(manifest_mode)}, "
-                f"expected {oct(0o600)}"
-            )
+        if os.name == "posix":
+            manifest_mode = stat.S_IMODE(manifest_file.stat().st_mode)
+            if manifest_mode != 0o600:
+                issues.append(
+                    f"Snapshot manifest {manifest_file.name} has mode {oct(manifest_mode)}, "
+                    f"expected {oct(0o600)}"
+                )
         snapshot_count += 1
         try:
             manifest = load_snapshot(repo, manifest_file.stem, verify_checksum=True)

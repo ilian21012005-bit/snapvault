@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from snapvault import __version__
 from snapvault.cas import CasRepository
 from snapvault.models import RepositoryError, RetentionPolicy, SnapVaultError
 from snapvault.retention import prune_repo
@@ -46,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="snapvault",
         description="Local-first deduplicated CAS backup engine with anti-bitrot verification.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Initialize a new SnapVault repository")
@@ -274,6 +276,8 @@ def _cmd_prune(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if not (0 <= args.port <= 65535):
+        raise RepositoryError(f"Port must be between 0 and 65535, got {args.port}")
     repo = CasRepository.open(args.repo)
     token = args.token or os.environ.get("SNAPVAULT_TOKEN")
     server, effective_token = create_server(

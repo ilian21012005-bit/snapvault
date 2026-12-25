@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "snapvault"
-version = "0.2.0"
+version = "0.3.0"
 description = "Zero-dependency local-first Content-Addressable Storage (CAS) backup engine with immutable snapshots, anti-bitrot verification, GFS retention, CLI, and Web Dashboard."
 readme = "README.md"
 license = "MIT"
@@ -21,7 +21,7 @@ classifiers = [
   "Intended Audience :: Developers",
   "Intended Audience :: System Administrators",
   "License :: OSI Approved :: MIT License",
-  "Operating System :: POSIX :: Linux",
+  "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",

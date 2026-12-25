@@ -248,15 +248,27 @@ def validate_sha256_hex(digest: str) -> str:
 
 
 def validate_relative_path(rel_path: str) -> PurePosixPath:
-    """Strictly validate a relative POSIX path against traversal attacks."""
+    """Strictly validate a canonical relative POSIX path against traversal attacks."""
     if not rel_path or "\x00" in rel_path or "\\" in rel_path:
         raise PathValidationError(f"Invalid relative path: {rel_path!r}")
-    if rel_path.startswith("/") or (len(rel_path) >= 2 and rel_path[1] == ":"):
-        raise PathValidationError(f"Absolute or drive-prefixed path rejected: {rel_path!r}")
+    if (
+        rel_path.startswith("/")
+        or rel_path.endswith("/")
+        or (len(rel_path) >= 2 and rel_path[1] == ":")
+    ):
+        raise PathValidationError(
+            f"Absolute, trailing-slash, or drive-prefixed path rejected: {rel_path!r}"
+        )
+    raw_segments = rel_path.split("/")
+    for seg in raw_segments:
+        if seg in ("", ".", ".."):
+            raise PathValidationError(
+                f"Unsafe or non-canonical path segment {seg!r} in {rel_path!r}"
+            )
     posix = PurePosixPath(rel_path)
     parts = posix.parts
-    if not parts:
-        raise PathValidationError(f"Empty path rejected: {rel_path!r}")
+    if not parts or posix.as_posix() != rel_path:
+        raise PathValidationError(f"Non-canonical relative path rejected: {rel_path!r}")
     for part in parts:
         if part in ("", ".", ".."):
             raise PathValidationError(f"Unsafe path segment {part!r} in {rel_path!r}")
@@ -274,8 +286,11 @@ def is_within_root(candidate: Path, root: Path) -> bool:
 
 def ensure_dir(path: Path, mode: int = 0o700) -> None:
     """Create directory if missing and apply restrictive permissions."""
+    if path.is_symlink():
+        raise PathValidationError(f"Refusing to use symlink as directory: {path}")
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, mode)
+    if os.name == "posix":
+        os.chmod(path, mode)
 
 
 def canonical_json_bytes(payload: object) -> bytes:
@@ -287,6 +302,8 @@ def canonical_json_bytes(payload: object) -> bytes:
 
 def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
     """Atomically write bytes to dest using tempfile + fsync + chmod + os.replace."""
+    if dest.is_symlink():
+        raise PathValidationError(f"Refusing to overwrite symlink destination: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=str(dest.parent))
     tmp_path = Path(tmp_name)
@@ -295,7 +312,8 @@ def atomic_write_bytes(dest: Path, data: bytes, mode: int = 0o600) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, mode)
+        if os.name == "posix":
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, dest)
     except BaseException:
         tmp_path.unlink(missing_ok=True)

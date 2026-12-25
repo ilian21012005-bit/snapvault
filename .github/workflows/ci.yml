@@ -5,9 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -19,10 +24,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -35,8 +40,10 @@ jobs:
       - name: Run ruff lint
         run: ruff check .
 
-      - name: Run ty typecheck
-        run: ty check .
+      - name: Run ty typecheck (Linux & Windows targets)
+        run: |
+          ty check --python-platform linux .
+          ty check --python-platform win32 .
 
       - name: Run unittest suite
         env:
@@ -52,11 +59,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Run gitleaks secret scan
-        uses: gitleaks/gitleaks-action@v2
+      - name: Run gitleaks secret scan (full git history + working tree)
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" -o "${tmp_dir}/${archive}"
+          echo "${GITLEAKS_SHA256}  ${tmp_dir}/${archive}" | sha256sum -c -
+          tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir" gitleaks
+          "${tmp_dir}/gitleaks" git --no-banner --redact --verbose --log-opts="--no-textconv --all" .
+          "${tmp_dir}/gitleaks" dir --no-banner --redact --verbose .

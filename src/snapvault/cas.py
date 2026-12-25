@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 import sqlite3
+import sys
 import threading
 import zlib
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from snapvault.models import (
     ChunkRef,
@@ -33,6 +38,23 @@ _GEAR_WINDOW = 64
 _GEAR_MASK = AVG_CHUNK_SIZE - 1
 _ZLIB_LEVEL = 6
 _READ_BUFFER_SIZE = 4 * MAX_CHUNK_SIZE
+_MAX_COMPRESSED_CHUNK_BYTES = MAX_CHUNK_SIZE + 64 * 1024
+
+
+def _acquire_os_lock(fd: int, *, exclusive: bool) -> None:
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+
+
+def _release_os_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _build_gear_table() -> tuple[int, ...]:
@@ -112,19 +134,28 @@ class CasRepository:
         self._thread_lock = threading.RLock()
         self._flock_depth = 0
         self._flock_fd: int | None = None
+        self._flock_exclusive = False
 
     @contextmanager
     def lock(self, *, exclusive: bool = True) -> Generator[None]:
-        """Acquire a reentrant thread + OS advisory flock on the repository."""
+        """Acquire a reentrant thread + OS advisory file lock on the repository."""
         with self._thread_lock:
             if self._flock_depth == 0:
-                fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                if self.lock_path.is_symlink():
+                    raise RepositoryError(f"Lock file must not be a symlink: {self.lock_path}")
+                open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(self.lock_path, open_flags, 0o600)
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                    _acquire_os_lock(fd, exclusive=exclusive)
                 except BaseException:
                     os.close(fd)
                     raise
                 self._flock_fd = fd
+                self._flock_exclusive = exclusive
+            elif exclusive and not self._flock_exclusive and self._flock_fd is not None:
+                if sys.platform != "win32":
+                    _acquire_os_lock(self._flock_fd, exclusive=True)
+                self._flock_exclusive = True
             self._flock_depth += 1
             try:
                 yield
@@ -133,8 +164,9 @@ class CasRepository:
                 if self._flock_depth == 0 and self._flock_fd is not None:
                     fd_to_close = self._flock_fd
                     self._flock_fd = None
+                    self._flock_exclusive = False
                     try:
-                        fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                        _release_os_lock(fd_to_close)
                     finally:
                         os.close(fd_to_close)
 
@@ -142,6 +174,8 @@ class CasRepository:
     def init(cls, path: Path, exist_ok: bool = False) -> CasRepository:
         """Initialize a new SnapVault CAS repository with 0700/0600 permissions."""
         repo = cls(path)
+        if repo.raw_root.is_symlink():
+            raise RepositoryError(f"Repository root must not be a symlink: {repo.raw_root}")
         if repo.config_path.exists():
             if not exist_ok:
                 raise RepositoryError(f"Repository already initialized at {repo.root}")
@@ -170,6 +204,14 @@ class CasRepository:
     def open(cls, path: Path) -> CasRepository:
         """Open an existing SnapVault CAS repository and validate structure."""
         repo = cls(path)
+        if (
+            repo.raw_root.is_symlink()
+            or repo.config_path.is_symlink()
+            or repo.db_path.is_symlink()
+            or repo.chunks_dir.is_symlink()
+            or repo.snapshots_dir.is_symlink()
+        ):
+            raise RepositoryError(f"Refusing to open symlinked repository path: {repo.raw_root}")
         if not repo.config_path.is_file() or not repo.db_path.is_file():
             raise RepositoryError(f"Not a valid SnapVault repository: {repo.root}")
         return repo
@@ -206,7 +248,7 @@ class CasRepository:
                 );
                 """
             )
-        if self.db_path.exists():
+        if self.db_path.exists() and os.name == "posix":
             os.chmod(self.db_path, 0o600)
 
     def chunk_path(self, sha256: str) -> Path:
@@ -216,9 +258,16 @@ class CasRepository:
 
     def put_chunk(self, data: bytes) -> tuple[str, int, bool]:
         """Store a chunk if absent and return (sha256, stored_size, was_new)."""
+        if len(data) > MAX_CHUNK_SIZE:
+            raise RepositoryError(
+                f"Chunk size {len(data)} exceeds MAX_CHUNK_SIZE ({MAX_CHUNK_SIZE})"
+            )
         digest = hashlib.sha256(data).hexdigest()
         dest = self.chunk_path(digest)
         now = utc_now_iso()
+
+        if dest.is_symlink() or dest.parent.is_symlink():
+            raise CorruptDataError(f"Refusing to write chunk through symlink: {dest}")
 
         if dest.is_file():
             stored_size = dest.stat().st_size
@@ -264,18 +313,40 @@ class CasRepository:
         return file_hash.hexdigest(), offset, tuple(chunks)
 
     def read_chunk(self, sha256: str) -> bytes:
-        """Read, decompress, and SHA-256 verify a chunk from disk."""
+        """Read, bounded-decompress, and SHA-256 verify a chunk from disk."""
         digest = validate_sha256_hex(sha256)
         path = self.chunk_path(digest)
+        if path.is_symlink() or path.parent.is_symlink():
+            raise CorruptDataError(f"Refusing to read symlinked chunk {digest}")
         if not path.is_file():
             raise CorruptDataError(f"Missing chunk {digest}")
 
         try:
+            st = path.stat()
+            if st.st_size > _MAX_COMPRESSED_CHUNK_BYTES:
+                raise CorruptDataError(
+                    f"Compressed chunk {digest} exceeds maximum size ({st.st_size}B)"
+                )
             compressed = path.read_bytes()
         except OSError as exc:
             raise CorruptDataError(f"Failed to read chunk {digest}: {exc}") from exc
         try:
-            raw = zlib.decompress(compressed)
+            decompressor = zlib.decompressobj()
+            raw = decompressor.decompress(compressed, MAX_CHUNK_SIZE + 1)
+            if decompressor.unconsumed_tail or len(raw) > MAX_CHUNK_SIZE:
+                raise CorruptDataError(
+                    f"Chunk {digest} decompressed size exceeds MAX_CHUNK_SIZE ({MAX_CHUNK_SIZE}B)"
+                )
+            tail = decompressor.flush(MAX_CHUNK_SIZE - len(raw) + 1)
+            raw += tail
+            if len(raw) > MAX_CHUNK_SIZE:
+                raise CorruptDataError(
+                    f"Chunk {digest} decompressed size exceeds MAX_CHUNK_SIZE ({MAX_CHUNK_SIZE}B)"
+                )
+            if not decompressor.eof or decompressor.unused_data:
+                raise CorruptDataError(
+                    f"Truncated or trailing-garbage zlib stream in chunk {digest}"
+                )
         except zlib.error as exc:
             raise CorruptDataError(f"Corrupt zlib stream in chunk {digest}: {exc}") from exc
 
@@ -336,6 +407,8 @@ class CasRepository:
         for sha in digests:
             digest = validate_sha256_hex(sha)
             path = self.chunk_path(digest)
+            if path.is_symlink():
+                raise CorruptDataError(f"Refusing to delete symlinked chunk: {path}")
             if path.is_file():
                 reclaimed += path.stat().st_size
                 path.unlink()
