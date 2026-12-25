@@ -786,3 +786,68 @@ class TestCliAndWeb(unittest.TestCase):
         code, _, err_txt = self._run_cli(["serve", "--repo", str(self.repo_dir), "--port", "70000"])
         self.assertEqual(code, 1)
         self.assertIn("Port must be between", err_txt)
+
+    def test_web_duplicate_headers_and_concurrent_atomic_login_rate_limit(self) -> None:
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
+        repo = CasRepository.init(self.repo_dir)
+        server, _token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="concurrent-limit-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # 1. Duplicate Host header -> 400 Bad Request
+            raw_dup_host = (
+                f"GET /api/health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Host: evil.example:{port}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_dup_host)
+                resp_bytes = sock.recv(4096)
+            self.assertIn(b"400 ", resp_bytes.splitlines()[0])
+
+            # 2. Duplicate Content-Length header -> 400 Bad Request
+            raw_dup_cl = (
+                f"POST /api/session HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n"
+                "{}"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_dup_cl)
+                resp_bytes = sock.recv(4096)
+            self.assertIn(b"400 ", resp_bytes.splitlines()[0])
+
+            # 3. Concurrent burst of 30 invalid login attempts cannot bypass _MAX_LOGIN_FAILURES
+            server.release_login_slot(succeeded=True)
+
+            def _attempt(_idx: int) -> int:
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/session",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"token": "wrong-concurrent-token"}).encode("utf-8"),
+                )
+                return status
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                statuses = list(pool.map(_attempt, range(30)))
+
+            self.assertEqual(statuses.count(401), 20)
+            self.assertEqual(statuses.count(429), 10)
+            self.assertEqual(server._login_in_flight, 0)
+        finally:
+            server.shutdown()
+            server.server_close()

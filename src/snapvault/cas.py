@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sqlite3
 import sys
 import threading
+import time
 import zlib
 from collections.abc import Generator, Iterable, Iterator
 from contextlib import contextmanager
@@ -39,12 +41,24 @@ _GEAR_MASK = AVG_CHUNK_SIZE - 1
 _ZLIB_LEVEL = 6
 _READ_BUFFER_SIZE = 4 * MAX_CHUNK_SIZE
 _MAX_COMPRESSED_CHUNK_BYTES = MAX_CHUNK_SIZE + 64 * 1024
+_WIN_LOCK_TIMEOUT_SECONDS = 15.0
+_WIN_LOCK_POLL_INTERVAL = 0.02
 
 
 def _acquire_os_lock(fd: int, *, exclusive: bool) -> None:
     if sys.platform == "win32":
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_SECONDS
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise RepositoryError(f"Failed to acquire repository lock: {exc}") from exc
+                if time.monotonic() >= deadline:
+                    raise RepositoryError("Timed out acquiring repository lock") from exc
+                time.sleep(_WIN_LOCK_POLL_INTERVAL)
     else:
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
 

@@ -100,6 +100,7 @@ class SnapVaultHTTPServer(ThreadingHTTPServer):
         self.default_source = default_source.resolve() if default_source else None
         self.sessions: OrderedDict[str, float] = OrderedDict()
         self._login_failures: deque[float] = deque()
+        self._login_in_flight = 0
         self.repo_lock = threading.Lock()
         self.session_lock = threading.Lock()
         super().__init__(server_address, SnapVaultRequestHandler)
@@ -145,28 +146,30 @@ class SnapVaultHTTPServer(ThreadingHTTPServer):
                 if _constant_time_equal(candidate, existing):
                     self.sessions.pop(existing, None)
 
-    def check_login_rate_limit(self) -> bool:
-        """Return True if login attempts are within the allowed sliding window."""
+    def acquire_login_slot(self) -> bool:
+        """Atomically check and reserve an in-flight login slot within the sliding window."""
         now = time.monotonic()
         cutoff = now - _LOGIN_WINDOW_SECONDS
         with self.session_lock:
             while self._login_failures and self._login_failures[0] < cutoff:
                 self._login_failures.popleft()
-            return len(self._login_failures) < _MAX_LOGIN_FAILURES
+            if len(self._login_failures) + self._login_in_flight >= _MAX_LOGIN_FAILURES:
+                return False
+            self._login_in_flight += 1
+            return True
 
-    def record_login_failure(self) -> None:
-        """Record a failed login timestamp."""
+    def release_login_slot(self, *, succeeded: bool) -> None:
+        """Release an in-flight login slot and record failure or reset counter on success."""
         now = time.monotonic()
         cutoff = now - _LOGIN_WINDOW_SECONDS
         with self.session_lock:
-            while self._login_failures and self._login_failures[0] < cutoff:
-                self._login_failures.popleft()
-            self._login_failures.append(now)
-
-    def reset_login_failures(self) -> None:
-        """Clear failed login counter after a successful authentication."""
-        with self.session_lock:
-            self._login_failures.clear()
+            self._login_in_flight = max(0, self._login_in_flight - 1)
+            if succeeded:
+                self._login_failures.clear()
+            else:
+                while self._login_failures and self._login_failures[0] < cutoff:
+                    self._login_failures.popleft()
+                self._login_failures.append(now)
 
 
 class SnapVaultRequestHandler(BaseHTTPRequestHandler):
@@ -243,7 +246,11 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(chunk)
 
     def _check_host_header(self) -> bool:
-        host_hdr = (self.headers.get("Host") or "").strip().lower()
+        host_values = self.headers.get_all("Host") or []
+        if len(host_values) > 1:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Duplicate Host header"})
+            return False
+        host_hdr = (host_values[0] if host_values else "").strip().lower()
         if not host_hdr or host_hdr not in self.app_server.allowed_hosts:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid Host header"})
             return False
@@ -265,7 +272,10 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
     def _read_json_body(self) -> dict[str, Any]:
         if self.headers.get("Transfer-Encoding"):
             raise PathValidationError("Transfer-Encoding is not supported")
-        raw_len = self.headers.get("Content-Length", "0")
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1:
+            raise PathValidationError("Duplicate Content-Length header")
+        raw_len = cl_values[0] if cl_values else "0"
         try:
             length = int(raw_len)
         except ValueError as exc:
@@ -429,25 +439,28 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
             self._run_api(lambda: self._handle_api_post(path, self._read_json_body()))
 
     def _handle_login(self) -> None:
-        if not self.app_server.check_login_rate_limit():
+        if not self.app_server.acquire_login_slot():
             self._send_json(
                 HTTPStatus.TOO_MANY_REQUESTS,
                 {"error": "Too many failed login attempts; retry later"},
                 [("Retry-After", str(int(_LOGIN_WINDOW_SECONDS)))],
             )
             return
-        body = self._read_json_body()
-        token = body.get("token")
-        if not isinstance(token, str) or not _constant_time_equal(
-            token, self.app_server.auth_token
-        ):
-            self.app_server.record_login_failure()
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid access token"})
-            return
-        self.app_server.reset_login_failures()
-        session_id = self.app_server.issue_session()
-        cookie_val = f"{_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/"
-        self._send_json(HTTPStatus.OK, {"authenticated": True}, [("Set-Cookie", cookie_val)])
+        succeeded = False
+        try:
+            body = self._read_json_body()
+            token = body.get("token")
+            if not isinstance(token, str) or not _constant_time_equal(
+                token, self.app_server.auth_token
+            ):
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid access token"})
+                return
+            succeeded = True
+            session_id = self.app_server.issue_session()
+            cookie_val = f"{_COOKIE_NAME}={session_id}; HttpOnly; SameSite=Strict; Path=/"
+            self._send_json(HTTPStatus.OK, {"authenticated": True}, [("Set-Cookie", cookie_val)])
+        finally:
+            self.app_server.release_login_slot(succeeded=succeeded)
 
     def _handle_api_post(self, path: str, body: dict[str, Any]) -> None:
         repo = self.app_server.repo
