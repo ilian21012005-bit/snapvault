@@ -10,7 +10,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from snapvault.cas import CasRepository
+from snapvault.cas import MAX_CHUNK_SIZE, CasRepository
 from snapvault.ignore import is_ignored as _is_ignored
 from snapvault.ignore import load_ignore_patterns as _load_ignore_patterns
 from snapvault.ignore import should_prune_dir as _should_prune_dir
@@ -47,16 +47,22 @@ def _manifest_body(manifest: SnapshotManifest) -> dict[str, Any]:
     return data
 
 
+def _require_non_neg_int(raw: object, name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise CorruptDataError(f"Manifest field {name!r} must be a non-negative integer")
+    return raw
+
+
 def _parse_manifest_dict(raw: dict[str, Any], verify_checksum: bool = True) -> SnapshotManifest:
-    """Parse and optionally verify root_checksum of a snapshot manifest dictionary."""
+    """Parse and optionally verify root_checksum and invariants of a snapshot manifest dict."""
     try:
         snap_id = validate_snapshot_id(str(raw["id"]))
         created_at = str(raw["created_at"])
         source = str(raw["source"])
         label = None if raw.get("label") is None else str(raw["label"])
-        file_count = int(raw["file_count"])
-        total_bytes = int(raw["total_bytes"])
-        skipped_symlinks = int(raw.get("skipped_symlinks", 0))
+        file_count = _require_non_neg_int(raw["file_count"], "file_count")
+        total_bytes = _require_non_neg_int(raw["total_bytes"], "total_bytes")
+        skipped_symlinks = _require_non_neg_int(raw.get("skipped_symlinks", 0), "skipped_symlinks")
         root_checksum = validate_sha256_hex(str(raw["root_checksum"]))
         raw_files = raw["files"]
         if not isinstance(raw_files, list):
@@ -64,32 +70,83 @@ def _parse_manifest_dict(raw: dict[str, Any], verify_checksum: bool = True) -> S
 
         entries: list[FileEntry] = []
         seen_paths: set[str] = set()
+        seen_dir_prefixes: set[str] = set()
+        computed_total_bytes = 0
         for item in raw_files:
+            if not isinstance(item, dict):
+                raise CorruptDataError("Manifest file entry must be an object")
             rel_path = str(item["path"])
-            validate_relative_path(rel_path)
+            posix = validate_relative_path(rel_path)
             if rel_path in seen_paths:
                 raise CorruptDataError(f"Duplicate path in manifest: {rel_path}")
             seen_paths.add(rel_path)
-            chunks = tuple(
-                ChunkRef(
-                    sha256=validate_sha256_hex(str(c["sha256"])),
-                    offset=int(c["offset"]),
-                    length=int(c["length"]),
+            parts = posix.parts
+            for idx in range(1, len(parts)):
+                seen_dir_prefixes.add("/".join(parts[:idx]))
+
+            raw_chunks = item["chunks"]
+            if not isinstance(raw_chunks, list):
+                raise CorruptDataError(f"Manifest chunks for {rel_path} must be a list")
+
+            file_size = _require_non_neg_int(item["size"], "size")
+            file_mode = _require_non_neg_int(item["mode"], "mode")
+            mtime_ns = _require_non_neg_int(item["mtime_ns"], "mtime_ns")
+
+            chunk_list: list[ChunkRef] = []
+            running_offset = 0
+            for c in raw_chunks:
+                if not isinstance(c, dict):
+                    raise CorruptDataError(f"Manifest chunk entry for {rel_path} must be an object")
+                c_offset = _require_non_neg_int(c["offset"], "chunk.offset")
+                c_length = _require_non_neg_int(c["length"], "chunk.length")
+                if c_offset != running_offset:
+                    raise CorruptDataError(
+                        f"Non-contiguous chunk offset in {rel_path}: "
+                        f"expected {running_offset}, got {c_offset}"
+                    )
+                if c_length > MAX_CHUNK_SIZE:
+                    raise CorruptDataError(
+                        f"Chunk length {c_length} exceeds MAX_CHUNK_SIZE in {rel_path}"
+                    )
+                chunk_list.append(
+                    ChunkRef(
+                        sha256=validate_sha256_hex(str(c["sha256"])),
+                        offset=c_offset,
+                        length=c_length,
+                    )
                 )
-                for c in item["chunks"]
-            )
+                running_offset += c_length
+
+            if running_offset != file_size:
+                raise CorruptDataError(
+                    f"Chunk length sum ({running_offset}) != file size ({file_size}) for {rel_path}"
+                )
+
+            computed_total_bytes += file_size
             entries.append(
                 FileEntry(
                     path=rel_path,
-                    size=int(item["size"]),
-                    mode=int(item["mode"]),
-                    mtime_ns=int(item["mtime_ns"]),
+                    size=file_size,
+                    mode=file_mode,
+                    mtime_ns=mtime_ns,
                     sha256=validate_sha256_hex(str(item["sha256"])),
-                    chunks=chunks,
+                    chunks=tuple(chunk_list),
                 )
             )
     except (KeyError, TypeError, ValueError) as exc:
         raise CorruptDataError(f"Malformed snapshot manifest: {exc}") from exc
+
+    if seen_paths & seen_dir_prefixes:
+        conflict = sorted(seen_paths & seen_dir_prefixes)[0]
+        raise CorruptDataError(f"File/directory path conflict in manifest: {conflict}")
+    if file_count != len(entries):
+        raise CorruptDataError(
+            f"Manifest file_count mismatch: header={file_count}, entries={len(entries)}"
+        )
+    if total_bytes != computed_total_bytes:
+        raise CorruptDataError(
+            f"Manifest total_bytes mismatch: header={total_bytes}, sum={computed_total_bytes}"
+        )
 
     manifest = SnapshotManifest(
         id=snap_id,
@@ -258,9 +315,11 @@ def load_snapshot(
     snapshot_id: str,
     verify_checksum: bool = True,
 ) -> SnapshotManifest:
-    """Load a snapshot manifest by ID and verify its integrity."""
+    """Load a snapshot manifest by ID and verify its integrity and filename binding."""
     sid = validate_snapshot_id(snapshot_id)
     path = repo.snapshots_dir / f"{sid}.json"
+    if path.is_symlink():
+        raise CorruptDataError(f"Refusing to load symlinked snapshot manifest: {sid}")
     if not path.is_file():
         raise SnapshotNotFoundError(f"Snapshot not found: {sid}")
     try:
@@ -269,7 +328,12 @@ def load_snapshot(
         raise CorruptDataError(f"Failed to read snapshot {sid}: {exc}") from exc
     if not isinstance(raw, dict):
         raise CorruptDataError(f"Snapshot {sid} JSON root must be an object")
-    return _parse_manifest_dict(raw, verify_checksum=verify_checksum)
+    manifest = _parse_manifest_dict(raw, verify_checksum=verify_checksum)
+    if manifest.id != sid:
+        raise CorruptDataError(
+            f"Snapshot filename/id mismatch: file {sid}.json contains id {manifest.id!r}"
+        )
+    return manifest
 
 
 def list_snapshots(repo: CasRepository) -> list[SnapshotManifest]:
@@ -279,6 +343,8 @@ def list_snapshots(repo: CasRepository) -> list[SnapshotManifest]:
             return []
         manifests: list[SnapshotManifest] = []
         for path in sorted(repo.snapshots_dir.glob("*.json")):
+            if path.is_symlink():
+                raise CorruptDataError(f"Refusing to read symlinked snapshot manifest: {path.name}")
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError) as exc:
@@ -287,15 +353,21 @@ def list_snapshots(repo: CasRepository) -> list[SnapshotManifest]:
                 ) from exc
             if not isinstance(raw, dict):
                 raise CorruptDataError(f"Snapshot manifest {path.name} JSON root must be an object")
-            manifests.append(_parse_manifest_dict(raw, verify_checksum=True))
+            manifest = _parse_manifest_dict(raw, verify_checksum=True)
+            if manifest.id != path.stem:
+                raise CorruptDataError(
+                    f"Snapshot filename/id mismatch: {path.name} contains id {manifest.id!r}"
+                )
+            manifests.append(manifest)
         manifests.sort(key=lambda m: (m.created_at, m.id), reverse=True)
         return manifests
 
 
 def diff_snapshots(repo: CasRepository, id_a: str, id_b: str) -> DiffResult:
     """Compare snapshot A (base) against snapshot B (target)."""
-    snap_a = load_snapshot(repo, id_a)
-    snap_b = load_snapshot(repo, id_b)
+    with repo.lock(exclusive=False):
+        snap_a = load_snapshot(repo, id_a)
+        snap_b = load_snapshot(repo, id_b)
     map_a = {f.path: f for f in snap_a.files}
     map_b = {f.path: f for f in snap_b.files}
 
@@ -357,17 +429,25 @@ def diff_snapshots(repo: CasRepository, id_a: str, id_b: str) -> DiffResult:
 def _validate_restore_destination(target_root: Path, rel_path: str, overwrite: bool) -> Path:
     posix = validate_relative_path(rel_path)
     cursor = target_root
-    for part in posix.parts:
+    parts = posix.parts
+    for idx, part in enumerate(parts):
         cursor = cursor / part
         if cursor.is_symlink():
             raise PathValidationError(f"Refusing to traverse symlink during restore: {cursor}")
+        if idx < len(parts) - 1 and cursor.exists() and not cursor.is_dir():
+            raise RestoreConflictError(
+                f"Cannot create directory where regular file exists: {cursor}"
+            )
 
     dest = (target_root / posix).resolve(strict=False)
     if not is_within_root(dest, target_root) or dest == target_root:
         raise PathValidationError(f"Restore destination escapes target root: {rel_path!r}")
 
-    if dest.exists() and not overwrite:
-        raise RestoreConflictError(f"Destination exists (use --overwrite): {dest}")
+    if dest.exists():
+        if dest.is_dir():
+            raise RestoreConflictError(f"Cannot overwrite directory with file: {dest}")
+        if not overwrite:
+            raise RestoreConflictError(f"Destination exists (use --overwrite): {dest}")
     return dest
 
 
@@ -378,6 +458,16 @@ def restore_snapshot(
     overwrite: bool = False,
 ) -> dict[str, int]:
     """Safely and atomically restore a snapshot into target_dir."""
+    with repo.lock(exclusive=False):
+        return _restore_snapshot_locked(repo, snapshot_id, target_dir, overwrite=overwrite)
+
+
+def _restore_snapshot_locked(
+    repo: CasRepository,
+    snapshot_id: str,
+    target_dir: Path,
+    overwrite: bool = False,
+) -> dict[str, int]:
     manifest = load_snapshot(repo, snapshot_id, verify_checksum=True)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_root = target_dir.resolve(strict=True)
@@ -420,7 +510,10 @@ def restore_snapshot(
                     f"expected {entry.sha256} ({entry.size}B)"
                 )
 
-            os.chmod(tmp_path, entry.mode & 0o777)
+            if dest.is_symlink():
+                raise PathValidationError(f"Refusing to overwrite symlink during restore: {dest}")
+            if os.name == "posix":
+                os.chmod(tmp_path, entry.mode & 0o777)
             os.replace(tmp_path, dest)
         except OSError as exc:
             tmp_path.unlink(missing_ok=True)

@@ -326,11 +326,12 @@ class TestCliAndWeb(unittest.TestCase):
         self.assertEqual(doc["snapshot_count"], 1)
         self.assertEqual(doc["orphaned_chunk_count"], 0)
 
-        # Introduce permission drift -> doctor exits 1
-        os.chmod(self.repo_dir / "config.json", 0o644)
-        code, out, _ = self._run_cli(["doctor", "--repo", str(self.repo_dir), "--json"])
-        self.assertEqual(code, 1)
-        self.assertFalse(json.loads(out)["ok"])
+        # Introduce permission drift -> doctor exits 1 (POSIX permission bits)
+        if os.name == "posix":
+            os.chmod(self.repo_dir / "config.json", 0o644)
+            code, out, _ = self._run_cli(["doctor", "--repo", str(self.repo_dir), "--json"])
+            self.assertEqual(code, 1)
+            self.assertFalse(json.loads(out)["ok"])
 
     def test_web_single_file_download_and_error_codes(self) -> None:
         repo = CasRepository.init(self.repo_dir)
@@ -664,3 +665,189 @@ class TestCliAndWeb(unittest.TestCase):
         doc = json.loads(out)
         self.assertFalse(doc["ok"])
         self.assertTrue(any("config.json" in i for i in doc["issues"]))
+
+    def test_web_dns_rebinding_host_guard_strict_prune_rate_limit_and_headers(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        server, token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="hardened-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        auth_hdrs = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        try:
+            # 1. Defense-in-depth headers present
+            status, hdrs, _ = _http_request(port, "GET", "/api/health")
+            self.assertEqual(status, 200)
+            self.assertEqual(hdrs.get("cross-origin-resource-policy"), "same-origin")
+            self.assertIn("camera=()", hdrs.get("permissions-policy", ""))
+
+            # 2. DNS rebinding: attacker Host + matching attacker Origin rejected on GET & POST
+            for evil_host in (f"evil.example:{port}", f"127.0.0.1:{port + 1}"):
+                status, _, _ = _http_request(
+                    port,
+                    "GET",
+                    "/api/stats",
+                    headers={"Authorization": f"Bearer {token}", "Host": evil_host},
+                )
+                self.assertEqual(status, 403, f"GET should reject Host {evil_host!r}")
+
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/verify",
+                    headers={
+                        **auth_hdrs,
+                        "Host": evil_host,
+                        "Origin": f"http://{evil_host}",
+                    },
+                    body=b"{}",
+                )
+                self.assertEqual(status, 403, f"POST should reject Host/Origin {evil_host!r}")
+
+            # 3. Strict boolean validation on POST /api/prune dry_run
+            for bad_dry_run in ("false", 0, 1, None):
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/prune",
+                    headers=auth_hdrs,
+                    body=json.dumps({"dry_run": bad_dry_run}).encode("utf-8"),
+                )
+                self.assertEqual(status, 400, f"Expected 400 for dry_run={bad_dry_run!r}")
+
+            # 4. Transfer-Encoding rejected on JSON POST
+            status, _, _ = _http_request(
+                port,
+                "POST",
+                "/api/verify",
+                headers={**auth_hdrs, "Transfer-Encoding": "chunked"},
+                body=b"{}",
+            )
+            self.assertEqual(status, 400)
+
+            # 5. NUL byte / oversized label rejected on POST /api/backup
+            for bad_label in ("bad\x00label", "x" * 257, 123):
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/backup",
+                    headers=auth_hdrs,
+                    body=json.dumps({"label": bad_label}).encode("utf-8"),
+                )
+                self.assertEqual(status, 400, f"Expected 400 for label={bad_label!r}")
+
+            # 6. Session FIFO eviction preserves newest sessions instead of clearing all
+            first_sid = server.issue_session()
+            newest_sid = first_sid
+            for _ in range(64):
+                newest_sid = server.issue_session()
+            self.assertFalse(server.verify_session(first_sid))
+            self.assertTrue(server.verify_session(newest_sid))
+
+            # 7. Sliding-window rate limit on /api/session
+            for _ in range(20):
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/session",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"token": "wrong-token"}).encode("utf-8"),
+                )
+                self.assertEqual(status, 401)
+            status, hdrs, _ = _http_request(
+                port,
+                "POST",
+                "/api/session",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({"token": token}).encode("utf-8"),
+            )
+            self.assertEqual(status, 429)
+            self.assertIn("retry-after", hdrs)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_cli_version_and_invalid_serve_port(self) -> None:
+        CasRepository.init(self.repo_dir)
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            self.assertRaises(SystemExit) as cm,
+        ):
+            cli_main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("0.3.0", out.getvalue())
+
+        code, _, err_txt = self._run_cli(["serve", "--repo", str(self.repo_dir), "--port", "70000"])
+        self.assertEqual(code, 1)
+        self.assertIn("Port must be between", err_txt)
+
+    def test_web_duplicate_headers_and_concurrent_atomic_login_rate_limit(self) -> None:
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+
+        repo = CasRepository.init(self.repo_dir)
+        server, _token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="concurrent-limit-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # 1. Duplicate Host header -> 400 Bad Request
+            raw_dup_host = (
+                f"GET /api/health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Host: evil.example:{port}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_dup_host)
+                resp_bytes = sock.recv(4096)
+            self.assertIn(b"400 ", resp_bytes.splitlines()[0])
+
+            # 2. Duplicate Content-Length header -> 400 Bad Request
+            raw_dup_cl = (
+                f"POST /api/session HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: 2\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n"
+                "{}"
+            ).encode("ascii")
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(raw_dup_cl)
+                resp_bytes = sock.recv(4096)
+            self.assertIn(b"400 ", resp_bytes.splitlines()[0])
+
+            # 3. Concurrent burst of 30 invalid login attempts cannot bypass _MAX_LOGIN_FAILURES
+            server.release_login_slot(succeeded=True)
+
+            def _attempt(_idx: int) -> int:
+                status, _, _ = _http_request(
+                    port,
+                    "POST",
+                    "/api/session",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps({"token": "wrong-concurrent-token"}).encode("utf-8"),
+                )
+                return status
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                statuses = list(pool.map(_attempt, range(30)))
+
+            self.assertEqual(statuses.count(401), 20)
+            self.assertEqual(statuses.count(429), 10)
+            self.assertEqual(server._login_in_flight, 0)
+        finally:
+            server.shutdown()
+            server.server_close()

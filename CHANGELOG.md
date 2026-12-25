@@ -5,6 +5,22 @@ All notable changes to SnapVault will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-25
+
+### Security
+- **Zlib Bomb Protection (`cas.py`)**: Bounded chunk decompression via `zlib.decompressobj()` capped strictly at `MAX_CHUNK_SIZE` (512 KiB) with compressed file size bounds and rejection of truncated or trailing-garbage streams.
+- **DNS Rebinding & Host/Origin CSRF Hardening (`web.py`, `web_utils.py`)**: Strictly validate HTTP `Host` headers against the bound loopback socket address/port on all GET and POST requests, reject duplicate `Host` and `Content-Length` headers (`400 Bad Request`), derive allowed `Origin` values exclusively from the server's trusted loopback endpoints (never from client-supplied `Host`), reject `Transfer-Encoding` on JSON bodies, and add `Cross-Origin-Resource-Policy: same-origin` and `Permissions-Policy` headers.
+- **Session & Brute-Force Hardening (`web.py`)**: Replaced full-set session clearing with bounded FIFO eviction + 12-hour TTL, added atomic slot-reservation login rate limiting (`429 Too Many Requests` + `Retry-After`, eliminating concurrent TOCTOU races), enforced strict boolean typing for `dry_run` on `POST /api/prune`, and validated `source`/`label` bounds and NUL bytes on `POST /api/backup`.
+- **Canonical Paths, Manifest Invariants & Symlink Guards (`models.py`, `cas.py`, `snapshot.py`, `verify.py`)**: Reject non-canonical relative paths (`a//b`, `a/./b`, trailing `/`), enforce snapshot filename-to-ID binding, verify `file_count`, `total_bytes`, contiguous chunk offsets, and file/directory path conflicts during manifest parsing, guard against symlinked repository/chunk/manifest paths, acquire shared repository locks during `restore` and `diff`, reject directory overwrites and file-blocking-parent conflicts atomically before restore writes, and detect wrong shard directories or invalid chunk filenames in `verify` and `doctor`.
+
+### Added
+- **Cross-Platform File Locking (`cas.py`)**: Added native Windows `msvcrt.locking` fallback alongside POSIX `fcntl.flock` + `O_NOFOLLOW`, plus reentrant shared-to-exclusive lock upgrades, enabling full native execution and typechecking on Linux and Windows.
+- **CLI Polish (`cli.py`)**: Added `snapvault --version` flag and strict `0..65535` port range validation on `snapvault serve`.
+
+### Fixed
+- **CI `gitleaks` Job & Actions Deprecations (`.github/workflows/ci.yml`)**: Replaced `gitleaks/gitleaks-action@v2` (which failed with `fatal: ambiguous argument '<root>^..HEAD'` on root-commit pushes and HTTP 403 on pull requests without `pull-requests: read`) with a SHA-256-verified official `gitleaks v8.30.1` CLI scan of full git history and working tree; pinned `actions/checkout@v7.0.1` and `actions/setup-python@v7.1.0` to eliminate Node.js 20 deprecation warnings.
+- **GFS Timestamp Parsing (`retention.py`)**: Surface malformed `created_at` timestamps as `CorruptDataError` rather than raw `ValueError`.
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

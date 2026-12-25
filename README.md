@@ -32,7 +32,7 @@ flowchart LR
 
 ### 1. Deduplicated Content-Addressable Storage (`cas.py`)
 - **Bounded Content-Defined Chunking (CDC)**: Uses a deterministic 64-bit Gear rolling hash (`64 KiB` min, `128 KiB` target, `512 KiB` max) so shifted edits still deduplicate across snapshots.
-- **Zlib Compression & Sharding**: Chunks are zlib-compressed and stored under `chunks/<sha256[:2]>/<sha256>.zlib`.
+- **Zlib Compression, Bomb Guard & Sharding**: Chunks are zlib-compressed and stored under `chunks/<sha256[:2]>/<sha256>.zlib`, with bounded decompression capped at `MAX_CHUNK_SIZE` (512 KiB) and cross-platform repository locking (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows).
 - **Atomic Crash-Safe Writes**: All chunks, manifests, and config files are written via `tempfile` + `fsync` + `os.chmod(0o600)` + `os.replace`, with `0o700` repository directories.
 - **SQLite Index (`index.db`)**: Tracks chunk sizes and snapshot metadata to compute `logical_bytes`, `stored_bytes`, `dedup_ratio`, and `space_savings_pct`.
 
@@ -51,7 +51,7 @@ flowchart LR
 - Supports dry-run previews before deleting expired snapshots and garbage-collecting unreferenced chunks.
 
 ### 5. Hardened Loopback Web Dashboard (`web.py` + `static/`)
-- Binds strictly to loopback addresses (`127.0.0.1` / `::1`) via `ThreadingHTTPServer` (`allow_reuse_address`, `15s` socket timeout).
+- Binds strictly to loopback addresses (`127.0.0.1` / `::1`) via `ThreadingHTTPServer` (`allow_reuse_address`, `15s` socket timeout) with strict `Host`/`Origin` DNS-rebinding guards, sliding-window login rate limiting, and FIFO TTL sessions.
 - Constant-time `hmac.compare_digest` Bearer token and `HttpOnly; SameSite=Strict` session cookie authentication.
 - Strict Content Security Policy (`default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'`), zero `innerHTML`, zero inline scripts/styles.
 - WCAG 2.2 AA Dark/Light dashboard with `tabular-nums` KPIs, Snapshot Timeline, File Explorer with live `X / Y files` counter and one-click **Download** button, Diff Viewer, 1-click Integrity Scrub, `<dialog role="alertdialog">` Prune confirmation, and keyboard shortcuts (`/` focuses file filter, `r` refreshes dashboard, `Esc` closes dialog).

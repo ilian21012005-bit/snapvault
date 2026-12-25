@@ -5,13 +5,22 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from snapvault.cas import CasRepository
-from snapvault.models import PruneReport, RetentionPolicy, SnapshotManifest
+from snapvault.models import (
+    SHA256_HEX_RE,
+    CorruptDataError,
+    PruneReport,
+    RetentionPolicy,
+    SnapshotManifest,
+)
 from snapvault.snapshot import list_snapshots
 
 
 def _parse_created_at(created_at: str) -> datetime:
     normalized = created_at.replace("Z", "+00:00")
-    dt = datetime.fromisoformat(normalized)
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as exc:
+        raise CorruptDataError(f"Invalid snapshot created_at timestamp: {created_at!r}") from exc
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
@@ -86,9 +95,14 @@ def _prune_repo_locked(
     all_disk_chunks: set[str] = set()
     if repo.chunks_dir.is_dir():
         for prefix_dir in repo.chunks_dir.iterdir():
-            if prefix_dir.is_dir():
-                for chunk_file in prefix_dir.glob("*.zlib"):
-                    all_disk_chunks.add(chunk_file.stem)
+            if prefix_dir.is_symlink() or not prefix_dir.is_dir():
+                continue
+            for chunk_file in prefix_dir.glob("*.zlib"):
+                if chunk_file.is_symlink():
+                    continue
+                stem = chunk_file.stem
+                if SHA256_HEX_RE.fullmatch(stem) and prefix_dir.name == stem[:2]:
+                    all_disk_chunks.add(stem)
 
     all_db_chunks = {sha for sha, _, _ in repo.all_chunk_records()}
     unreferenced = sorted((all_disk_chunks | all_db_chunks) - referenced_chunks)

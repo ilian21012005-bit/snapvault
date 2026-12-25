@@ -7,10 +7,13 @@ cd "$ROOT_DIR"
 mapfile -t py_files < <(find . -path './.git' -prune -o -path './.venv' -prune -o -name '*.py' -print)
 
 if (( ${#py_files[@]} > 0 )); then
+  echo "==> [snapvault] ruff format check"
+  ruff format --check src tests
   echo "==> [snapvault] ruff check"
   ruff check .
   echo "==> [snapvault] ty typecheck"
-  ty check .
+  ty check --python-platform linux .
+  ty check --python-platform win32 .
 else
   echo "==> [snapvault] greenfield repo: no Python files yet (lint/typecheck armed)"
 fi
@@ -23,6 +26,7 @@ else
 fi
 
 echo "==> [snapvault] gitleaks secret scan"
+gitleaks git --no-banner --redact --log-opts="--no-textconv --all" .
 gitleaks dir --no-banner --redact .
 
 echo "==> [snapvault] PASS"

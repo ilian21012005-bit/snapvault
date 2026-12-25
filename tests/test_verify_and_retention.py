@@ -259,3 +259,35 @@ class TestVerifyAndRetention(unittest.TestCase):
         no_cfg_report = run_doctor(CasRepository(self.repo_dir))
         self.assertFalse(no_cfg_report.ok)
         self.assertTrue(any("config.json" in i for i in no_cfg_report.issues))
+
+    def test_verify_and_doctor_detect_wrong_shard_and_invalid_chunk_filename(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "file.txt").write_text("shard check", encoding="utf-8")
+        create_snapshot(repo, self.src_dir)
+
+        bad_shard_dir = repo.chunks_dir / "ff"
+        bad_shard_dir.mkdir(mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(bad_shard_dir, 0o700)
+        wrong_shard_file = bad_shard_dir / f"{'aa' + '0' * 62}.zlib"
+        wrong_shard_file.write_bytes(b"junk")
+        invalid_name_file = bad_shard_dir / "not-a-sha.zlib"
+        invalid_name_file.write_bytes(b"junk")
+        if os.name == "posix":
+            os.chmod(wrong_shard_file, 0o600)
+            os.chmod(invalid_name_file, 0o600)
+
+        vrep = verify_repo(repo)
+        self.assertFalse(vrep.ok)
+        self.assertTrue(any("wrong shard directory" in e for e in vrep.errors))
+        self.assertTrue(any("Invalid chunk filename" in e for e in vrep.errors))
+
+        drep = run_doctor(repo)
+        self.assertFalse(drep.ok)
+        self.assertTrue(any("wrong shard directory" in i for i in drep.issues))
+        self.assertTrue(any("Invalid chunk filename" in i for i in drep.issues))
+
+    def test_gfs_retention_rejects_malformed_timestamp(self) -> None:
+        bad = [_fake_manifest("bad-ts", "not-a-timestamp")]
+        with self.assertRaises(CorruptDataError):
+            select_gfs_retention(bad, RetentionPolicy())

@@ -31,10 +31,27 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def allowed_loopback_hosts(bound_host: str, port: int) -> frozenset[str]:
+    """Build the strict set of allowed loopback Host header values for a bound socket."""
+    formatted = format_host_for_url(bound_host.strip().lower())
+    hosts = {f"{formatted}:{port}", f"localhost:{port}"}
+    if formatted == "localhost":
+        hosts.add(f"127.0.0.1:{port}")
+        hosts.add(f"[::1]:{port}")
+    return frozenset(hosts)
+
+
 def parse_non_neg_int(value: Any, name: str) -> int:
     """Parse a non-negative integer field, rejecting booleans and negatives."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise PathValidationError(f"{name} must be a non-negative integer")
+    return value
+
+
+def parse_bool(value: Any, name: str) -> bool:
+    """Parse a strict boolean field, rejecting integers and strings."""
+    if not isinstance(value, bool):
+        raise PathValidationError(f"{name} must be a boolean")
     return value
 
 

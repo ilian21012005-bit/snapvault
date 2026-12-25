@@ -62,9 +62,10 @@ class TestCasAndSnapshot(unittest.TestCase):
 
     def test_init_permissions_and_cdc_bounds(self) -> None:
         repo = CasRepository.init(self.repo_dir)
-        self.assertEqual(stat.S_IMODE(repo.root.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(repo.config_path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(repo.db_path.stat().st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(repo.root.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(repo.config_path.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(repo.db_path.stat().st_mode), 0o600)
 
         payload = _pseudo_random_bytes(b"seed-cdc", 1024 * 1024 + 17)
         chunks = list(iter_chunks_from_stream(io.BytesIO(payload)))
@@ -135,7 +136,8 @@ class TestCasAndSnapshot(unittest.TestCase):
         summary = restore_snapshot(repo, s1.id, restore_dir)
         self.assertEqual(summary["files_restored"], 3)
         self.assertEqual((restore_dir / "nested/modify.txt").read_text(encoding="utf-8"), "v1")
-        self.assertEqual(stat.S_IMODE((restore_dir / "nested/keep.txt").stat().st_mode), 0o700)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE((restore_dir / "nested/keep.txt").stat().st_mode), 0o700)
 
         with self.assertRaises(RestoreConflictError):
             restore_snapshot(repo, s1.id, restore_dir, overwrite=False)
@@ -337,3 +339,120 @@ class TestCasAndSnapshot(unittest.TestCase):
         cpath.write_bytes(bytes(corrupted))
         with self.assertRaises(CorruptDataError):
             iter_snapshot_file_chunks(repo, snap.id, "large.bin")
+
+    def test_zlib_bomb_and_trailing_garbage_rejected(self) -> None:
+        import zlib
+
+        repo = CasRepository.init(self.repo_dir)
+        # 2 MiB of zeros compresses to ~2 KiB -> exceeds MAX_CHUNK_SIZE (512 KiB)
+        bomb_raw = b"\x00" * (2 * 1024 * 1024)
+        bomb_sha = hashlib.sha256(bomb_raw).hexdigest()
+        bomb_path = repo.chunk_path(bomb_sha)
+        bomb_path.parent.mkdir(parents=True, exist_ok=True)
+        bomb_path.write_bytes(zlib.compress(bomb_raw, level=9))
+
+        with self.assertRaises(CorruptDataError):
+            repo.read_chunk(bomb_sha)
+
+        # put_chunk rejects raw chunk > MAX_CHUNK_SIZE
+        with self.assertRaises(RepositoryError):
+            repo.put_chunk(b"A" * (MAX_CHUNK_SIZE + 1))
+
+        # Trailing garbage appended to a valid zlib stream is rejected
+        good_raw = b"clean payload"
+        good_sha, _, _ = repo.put_chunk(good_raw)
+        good_path = repo.chunk_path(good_sha)
+        good_path.write_bytes(good_path.read_bytes() + b"TRAILING")
+        with self.assertRaises(CorruptDataError):
+            repo.read_chunk(good_sha)
+
+    def test_non_canonical_paths_manifest_invariants_and_rename_rejected(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "a.txt").write_text("alpha", encoding="utf-8")
+        snap = create_snapshot(repo, self.src_dir)
+        mpath = repo.snapshots_dir / f"{snap.id}.json"
+        base_raw = json.loads(mpath.read_text(encoding="utf-8"))
+
+        def _write_resigned(payload: dict[str, object], target: Path = mpath) -> None:
+            body = {k: v for k, v in payload.items() if k != "root_checksum"}
+            payload["root_checksum"] = compute_root_checksum(body)
+            target.write_text(json.dumps(payload), encoding="utf-8")
+
+        # 1. Non-canonical relative paths (double slash, dot segment, trailing slash)
+        for bad_rel in ("dir//a.txt", "dir/./a.txt", "dir/a.txt/", "./a.txt"):
+            bad = json.loads(json.dumps(base_raw))
+            bad["files"][0]["path"] = bad_rel
+            _write_resigned(bad)
+            with self.assertRaises((PathValidationError, CorruptDataError)):
+                load_snapshot(repo, snap.id)
+
+        # 2. Mismatched file_count / total_bytes / non-contiguous chunk offset
+        bad_count = json.loads(json.dumps(base_raw))
+        bad_count["file_count"] = 2
+        _write_resigned(bad_count)
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, snap.id)
+
+        bad_total = json.loads(json.dumps(base_raw))
+        bad_total["total_bytes"] = 999
+        _write_resigned(bad_total)
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, snap.id)
+
+        bad_offset = json.loads(json.dumps(base_raw))
+        bad_offset["files"][0]["chunks"][0]["offset"] = 1
+        _write_resigned(bad_offset)
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, snap.id)
+
+        # 3. File/directory path conflict ("sub" and "sub/child.txt")
+        conflict = json.loads(json.dumps(base_raw))
+        entry_a = dict(conflict["files"][0], path="sub")
+        entry_b = dict(conflict["files"][0], path="sub/child.txt")
+        conflict["files"] = [entry_a, entry_b]
+        conflict["file_count"] = 2
+        conflict["total_bytes"] = entry_a["size"] + entry_b["size"]
+        _write_resigned(conflict)
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, snap.id)
+
+        # 4. Renamed manifest file (filename stem != manifest.id) rejected
+        _write_resigned(json.loads(json.dumps(base_raw)))
+        renamed_path = repo.snapshots_dir / "forged-name.json"
+        renamed_path.write_text(mpath.read_text(encoding="utf-8"), encoding="utf-8")
+        with self.assertRaises(CorruptDataError):
+            load_snapshot(repo, "forged-name")
+        with self.assertRaises(CorruptDataError):
+            list_snapshots(repo)
+        renamed_path.unlink()
+
+    def test_restore_rejects_dir_overwrite_and_file_parent_conflict(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        (self.src_dir / "dir").mkdir()
+        (self.src_dir / "dir/file.txt").write_text("payload", encoding="utf-8")
+        (self.src_dir / "leaf.txt").write_text("leaf", encoding="utf-8")
+        snap = create_snapshot(repo, self.src_dir)
+
+        # Existing directory at file destination must fail even with overwrite=True
+        target_dir_conflict = self.root / "target_dir_conflict"
+        (target_dir_conflict / "leaf.txt").mkdir(parents=True)
+        with self.assertRaises(RestoreConflictError):
+            restore_snapshot(repo, snap.id, target_dir_conflict, overwrite=True)
+        self.assertFalse((target_dir_conflict / "dir" / "file.txt").exists())
+
+        # Existing regular file blocking parent directory creation fails before writing anything
+        target_file_parent = self.root / "target_file_parent"
+        target_file_parent.mkdir()
+        (target_file_parent / "dir").write_text("blocking file", encoding="utf-8")
+        with self.assertRaises(RestoreConflictError):
+            restore_snapshot(repo, snap.id, target_file_parent, overwrite=True)
+        self.assertFalse((target_file_parent / "leaf.txt").exists())
+
+    def test_reentrant_lock_upgrade(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        with repo.lock(exclusive=False):
+            self.assertFalse(repo._flock_exclusive)
+            with repo.lock(exclusive=True):
+                self.assertTrue(repo._flock_exclusive)
+            self.assertTrue(repo._flock_exclusive)
+        self.assertIsNone(repo._flock_fd)
