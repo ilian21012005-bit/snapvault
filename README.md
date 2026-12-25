@@ -40,7 +40,8 @@ flowchart LR
 - **`.snapvaultignore` & `--exclude`**: Reads an optional non-symlink `.snapvaultignore` at the source root (ignoring empty lines and `#` comments) plus repeatable `--exclude` patterns or API `exclude_patterns`. Supports directory rules (`__pycache__/`), basename globs (`*.tmp`), and path globs (`dist/**`, `foo/*.log`), pruning ignored directories early during `os.walk`.
 - **Safe Directory Walk**: Skips the repository directory (if nested inside source) and ignores symlinks resolving outside the source root.
 - **Tamper-Evident Manifests**: Each snapshot (`snapshots/<id>.json`) stores sorted file metadata, chunk references, and a canonical SHA-256 `root_checksum`.
-- **Strict Anti-Path-Traversal Restore & Single-File Recovery**: Validates every relative path against `..`, absolute/drive prefixes, NUL bytes, and intermediate symlink escapes before writing files atomically or streaming verified single-file bytes via `read_snapshot_file_bytes()`.
+- **Strict Anti-Path-Traversal Restore & Single-File Recovery**: Validates every relative path against `..`, absolute/drive prefixes, NUL bytes, and intermediate symlink escapes before writing files atomically (`restore`, `restore-file`) or streaming verified single-file bytes via `iter_snapshot_file_chunks()` / `read_snapshot_file_bytes()`.
+- **Scope Note (Encryption at Rest)**: Encryption at rest is intentionally **out of scope** to keep SnapVault's core strictly stdlib-only and dependency-free. To protect backups at rest, store repositories on encrypted volumes (LUKS, FileVault, BitLocker) or wrap exports with external tools such as `age` or `gpg`.
 
 ### 3. Anti-Bitrot Verification & Repository Doctor (`verify.py`)
 - **`verify`**: Scrubs every `.zlib` chunk on disk (decompression + SHA-256 verification against its address) and validates every snapshot manifest's `root_checksum` and chunk references.
@@ -77,6 +78,8 @@ PYTHONPATH=src python3 -m snapvault diff --repo /path/to/vault <id-a> <id-b>
 PYTHONPATH=src python3 -m snapvault verify --repo /path/to/vault
 PYTHONPATH=src python3 -m snapvault doctor --repo /path/to/vault --json
 PYTHONPATH=src python3 -m snapvault restore --repo /path/to/vault <snapshot-id> --target /path/to/restore
+PYTHONPATH=src python3 -m snapvault restore-file --repo /path/to/vault <snapshot-id> docs/readme.txt \
+  --output /path/to/readme.txt --json
 
 # Preview GFS retention and prune with explicit confirmation
 PYTHONPATH=src python3 -m snapvault prune --repo /path/to/vault --keep-last 5 --keep-daily 7 --dry-run

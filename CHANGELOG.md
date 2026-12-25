@@ -5,6 +5,16 @@ All notable changes to SnapVault will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Single-File CLI Restore (`restore-file`)**: Added `snapvault restore-file --repo <path> <snapshot_id> <rel_path> --output <path>` (`--overwrite`, `--json`) reusing `iter_snapshot_file_chunks()` with end-to-end SHA-256 verification, strict path-traversal and symlink guards on both source path and destination/parent directories, and atomic `tempfile` + `fsync` + `chmod(0600)` + `os.replace` writes.
+- **Release Workflow (`.github/workflows/release.yml`)**: Automated tag-triggered (`v*`) GitHub Releases with full-SHA pinned actions, least-privilege permissions (`contents: read` globally, `contents: write` on the `release` job only), tag/version validation, `ruff`/`ty`/`unittest` verification, wheel + sdist build, and `CHECKSUMS.sha256`.
+
+### Security
+- **Cookie Parsing Hardening (`web.py`)**: Narrowed session cookie parsing exception handling from `except Exception:` to `except (CookieError, ValueError):`.
+- **Policy & Scope Documentation (`SECURITY.md`, `README.md`)**: Updated supported versions in `SECURITY.md` (`0.3.x` supported, `0.2.x` security fixes only, `0.1.x` unsupported) and documented explicitly that encryption at rest is out of scope to preserve the stdlib-only core.
+
 ## [0.3.0] - 2026-12-25
 
 ### Security

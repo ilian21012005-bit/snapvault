@@ -604,3 +604,116 @@ def read_snapshot_file_bytes(
                 f"expected {entry.sha256} ({entry.size}B)"
             )
         return bytes(buf)
+
+
+def _validate_single_file_output(output_path: Path, overwrite: bool) -> Path:
+    """Validate single-file restore output path against traversal, symlinks, and conflicts."""
+    raw_output = str(output_path)
+    if not raw_output or "\x00" in raw_output:
+        raise PathValidationError(f"Invalid output path: {output_path!r}")
+    if ".." in output_path.parts:
+        raise PathValidationError(f"Parent traversal ('..') rejected in output path: {output_path}")
+    if not output_path.name or output_path.name in (".", ".."):
+        raise PathValidationError(f"Output path must refer to a file: {output_path}")
+    if output_path.is_symlink():
+        raise PathValidationError(f"Refusing to write to symlink output path: {output_path}")
+
+    parent = output_path.parent
+    cursor = parent
+    while True:
+        if cursor.is_symlink():
+            raise PathValidationError(
+                f"Refusing to restore through symlink parent directory: {cursor}"
+            )
+        if cursor.exists() and not cursor.is_dir():
+            raise RestoreConflictError(
+                f"Cannot create parent directory where non-directory exists: {cursor}"
+            )
+        next_cursor = cursor.parent
+        if next_cursor == cursor:
+            break
+        cursor = next_cursor
+
+    dest = parent.resolve(strict=False) / output_path.name
+    if dest.is_symlink():
+        raise PathValidationError(f"Refusing to write to symlink output path: {dest}")
+    if dest.exists():
+        if dest.is_dir():
+            raise RestoreConflictError(f"Cannot overwrite directory with file: {dest}")
+        if not overwrite:
+            raise RestoreConflictError(f"Destination exists (use --overwrite): {dest}")
+    return dest
+
+
+def restore_snapshot_file(
+    repo: CasRepository,
+    snapshot_id: str,
+    rel_path: str,
+    output_path: Path,
+    *,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    """Safely verify and atomically restore a single file from a snapshot to output_path."""
+    validate_relative_path(rel_path)
+    sid = validate_snapshot_id(snapshot_id)
+    dest = _validate_single_file_output(output_path, overwrite=overwrite)
+
+    with repo.lock(exclusive=False):
+        entry, chunk_iter = iter_snapshot_file_chunks(repo, sid, rel_path)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RepositoryError(
+                f"Cannot prepare destination directory {dest.parent}: {exc}"
+            ) from exc
+
+        if dest.parent.is_symlink():
+            raise PathValidationError(
+                f"Refusing to restore through symlink parent directory: {dest.parent}"
+            )
+
+        file_hash = hashlib.sha256()
+        written = 0
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".restore-file-", dir=str(dest.parent))
+        except OSError as exc:
+            raise RepositoryError(f"Cannot create staging file in {dest.parent}: {exc}") from exc
+
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                for chunk_bytes in chunk_iter:
+                    handle.write(chunk_bytes)
+                    file_hash.update(chunk_bytes)
+                    written += len(chunk_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+            digest = file_hash.hexdigest()
+            if written != entry.size or digest != entry.sha256:
+                raise CorruptDataError(
+                    f"Restored file checksum/size mismatch for {entry.path}: "
+                    f"expected {entry.sha256} ({entry.size}B)"
+                )
+
+            if dest.is_symlink() or dest.parent.is_symlink():
+                raise PathValidationError(f"Refusing to overwrite symlink destination: {dest}")
+            if dest.exists() and dest.is_dir():
+                raise RestoreConflictError(f"Cannot overwrite directory with file: {dest}")
+            if os.name == "posix":
+                os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, dest)
+        except OSError as exc:
+            tmp_path.unlink(missing_ok=True)
+            raise RepositoryError(f"Failed restoring {entry.path}: {exc}") from exc
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    return {
+        "snapshot_id": sid,
+        "path": entry.path,
+        "output": str(dest),
+        "size": written,
+        "sha256": digest,
+    }

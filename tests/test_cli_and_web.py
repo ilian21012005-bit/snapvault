@@ -851,3 +851,211 @@ class TestCliAndWeb(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_cli_restore_file_round_trip_errors_and_multi_chunk(self) -> None:
+        import hashlib
+        import stat
+
+        code, _, _ = self._run_cli(["init", "--repo", str(self.repo_dir), "--json"])
+        self.assertEqual(code, 0)
+
+        payload = bytearray()
+        for idx in range(40_000):
+            payload.extend(hashlib.sha256(b"cli-cdc-" + idx.to_bytes(4, "big")).digest())
+        big_bytes = bytes(payload)  # 1.28 MiB -> guaranteed multi-chunk CDC
+        nested = self.src_dir / "nested"
+        nested.mkdir()
+        (nested / "archive.bin").write_bytes(big_bytes)
+
+        code, out, _ = self._run_cli(
+            ["backup", "--repo", str(self.repo_dir), "--source", str(self.src_dir), "--json"]
+        )
+        self.assertEqual(code, 0)
+        snap = json.loads(out)["snapshot"]
+        snap_id = snap["id"]
+        entry = next(f for f in snap["files"] if f["path"] == "nested/archive.bin")
+        self.assertGreaterEqual(len(entry["chunks"]), 2)
+
+        # Round-trip restore-file with --json into a new nested dir
+        out_file = self.root / "recovered" / "sub" / "archive.bin"
+        code, out, _ = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "nested/archive.bin",
+                "--output",
+                str(out_file),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0)
+        meta = json.loads(out)
+        self.assertEqual(meta["snapshot_id"], snap_id)
+        self.assertEqual(meta["path"], "nested/archive.bin")
+        self.assertEqual(meta["size"], len(big_bytes))
+        self.assertEqual(meta["sha256"], hashlib.sha256(big_bytes).hexdigest())
+        self.assertEqual(out_file.read_bytes(), big_bytes)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o600)
+
+        # Refuses overwrite without --overwrite, succeeds with --overwrite (plain text output)
+        code, _, err = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "nested/archive.bin",
+                "--output",
+                str(out_file),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("--overwrite", err)
+
+        code, out, _ = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "nested/archive.bin",
+                "--output",
+                str(out_file),
+                "--overwrite",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("nested/archive.bin", out)
+
+        # Reject path traversal in rel_path and --output
+        for bad_rel in ("../etc/passwd", "/etc/passwd", "nested\\archive.bin"):
+            code, _, _ = self._run_cli(
+                [
+                    "restore-file",
+                    "--repo",
+                    str(self.repo_dir),
+                    snap_id,
+                    bad_rel,
+                    "--output",
+                    str(self.root / "bad_out.bin"),
+                    "--json",
+                ]
+            )
+            self.assertEqual(code, 1)
+            self.assertFalse((self.root / "bad_out.bin").exists())
+
+        code, _, _ = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "hello.txt",
+                "--output",
+                str(self.root / "sub" / ".." / "escape.txt"),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 1)
+
+        # Reject symlink --output and symlink parent directory
+        outside_file = self.root / "outside.txt"
+        outside_file.write_text("do-not-touch", encoding="utf-8")
+        sym_out = self.root / "sym_out.txt"
+        sym_out.symlink_to(outside_file)
+        code, _, _ = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "hello.txt",
+                "--output",
+                str(sym_out),
+                "--overwrite",
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(outside_file.read_text(encoding="utf-8"), "do-not-touch")
+
+        outside_dir = self.root / "outside_dir"
+        outside_dir.mkdir()
+        sym_parent = self.root / "sym_parent"
+        sym_parent.symlink_to(outside_dir)
+        code, _, _ = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "hello.txt",
+                "--output",
+                str(sym_parent / "hello.txt"),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse((outside_dir / "hello.txt").exists())
+
+        # Corrupt chunk on disk -> exit 1 and no output written
+        repo = CasRepository.open(self.repo_dir)
+        cpath = repo.chunk_path(entry["chunks"][-1]["sha256"])
+        corrupt = bytearray(cpath.read_bytes())
+        corrupt[-1] ^= 0xFF
+        cpath.write_bytes(bytes(corrupt))
+        corrupt_out = self.root / "corrupt_target" / "archive.bin"
+        code, _, err = self._run_cli(
+            [
+                "restore-file",
+                "--repo",
+                str(self.repo_dir),
+                snap_id,
+                "nested/archive.bin",
+                "--output",
+                str(corrupt_out),
+            ]
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(corrupt_out.exists())
+        self.assertFalse(corrupt_out.parent.exists())
+        self.assertIn("Error:", err)
+
+    def test_web_malformed_cookie_returns_401(self) -> None:
+        from unittest.mock import patch
+
+        repo = CasRepository.init(self.repo_dir)
+        server, _token = create_server(
+            repo,
+            host="127.0.0.1",
+            port=0,
+            auth_token="cookie-test-token-12345",
+            default_source=self.src_dir,
+        )
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            # Invalid cookie syntax returns clean 401
+            status, _, _ = _http_request(
+                port,
+                "GET",
+                "/api/stats",
+                headers={"Cookie": "snapvault_session=[bad;"},
+            )
+            self.assertEqual(status, 401)
+
+            # CookieError raised inside SimpleCookie.load returns clean 401
+            from http.cookies import CookieError
+
+            with patch("snapvault.web.SimpleCookie.load", side_effect=CookieError("bad cookie")):
+                status, _, _ = _http_request(
+                    port,
+                    "GET",
+                    "/api/stats",
+                    headers={"Cookie": "snapvault_session=abc"},
+                )
+            self.assertEqual(status, 401)
+        finally:
+            server.shutdown()
+            server.server_close()

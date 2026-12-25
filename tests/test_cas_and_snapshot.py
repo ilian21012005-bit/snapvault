@@ -36,6 +36,7 @@ from snapvault.snapshot import (
     load_snapshot,
     read_snapshot_file_bytes,
     restore_snapshot,
+    restore_snapshot_file,
 )
 
 
@@ -456,3 +457,108 @@ class TestCasAndSnapshot(unittest.TestCase):
                 self.assertTrue(repo._flock_exclusive)
             self.assertTrue(repo._flock_exclusive)
         self.assertIsNone(repo._flock_fd)
+
+    def test_restore_snapshot_file_round_trip_and_multi_chunk_cdc(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        payload = _pseudo_random_bytes(b"restore-file-cdc", 1024 * 1024 + 512)
+        sub = self.src_dir / "docs"
+        sub.mkdir()
+        (sub / "data.bin").write_bytes(payload)
+        snap = create_snapshot(repo, self.src_dir)
+        entry = next(f for f in snap.files if f.path == "docs/data.bin")
+        self.assertGreaterEqual(len(entry.chunks), 2)
+
+        dest = self.root / "out" / "nested" / "data.bin"
+        meta = restore_snapshot_file(repo, snap.id, "docs/data.bin", dest)
+        self.assertEqual(meta["snapshot_id"], snap.id)
+        self.assertEqual(meta["path"], "docs/data.bin")
+        self.assertEqual(meta["size"], len(payload))
+        self.assertEqual(meta["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(dest.read_bytes(), payload)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+
+        # Existing file refused unless overwrite=True
+        with self.assertRaises(RestoreConflictError):
+            restore_snapshot_file(repo, snap.id, "docs/data.bin", dest, overwrite=False)
+        restore_snapshot_file(repo, snap.id, "docs/data.bin", dest, overwrite=True)
+        self.assertEqual(dest.read_bytes(), payload)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+
+        # Missing file / snapshot
+        with self.assertRaises(SnapshotNotFoundError):
+            restore_snapshot_file(repo, snap.id, "docs/missing.bin", self.root / "m.bin")
+        with self.assertRaises(SnapshotNotFoundError):
+            restore_snapshot_file(repo, "missing-snap-id", "docs/data.bin", self.root / "m.bin")
+
+        # Existing directory at output and regular file blocking parent
+        existing_dir = self.root / "existing_dir"
+        existing_dir.mkdir()
+        with self.assertRaises(RestoreConflictError):
+            restore_snapshot_file(repo, snap.id, "docs/data.bin", existing_dir, overwrite=True)
+
+        blocker = self.root / "blocker"
+        blocker.write_text("file", encoding="utf-8")
+        with self.assertRaises(RestoreConflictError):
+            restore_snapshot_file(repo, snap.id, "docs/data.bin", blocker / "child.bin")
+
+    def test_restore_snapshot_file_rejects_traversal_symlinks_and_corrupt_chunk(self) -> None:
+        repo = CasRepository.init(self.repo_dir)
+        payload = _pseudo_random_bytes(b"restore-file-sec", 1024 * 1024 + 33)
+        (self.src_dir / "docs").mkdir()
+        (self.src_dir / "docs/blob.bin").write_bytes(payload)
+        snap = create_snapshot(repo, self.src_dir)
+        entry = next(f for f in snap.files if f.path == "docs/blob.bin")
+        self.assertGreaterEqual(len(entry.chunks), 2)
+
+        # Bad relative paths inside snapshot
+        for bad_rel in ("../secret.txt", "/etc/passwd", "docs\\blob.bin", "docs//blob.bin", ""):
+            with self.assertRaises(PathValidationError):
+                restore_snapshot_file(repo, snap.id, bad_rel, self.root / "safe.bin")
+
+        # Traversal or degenerate output paths
+        for bad_out in (
+            self.root / ".." / "escape.bin",
+            self.root / "a" / ".." / "escape.bin",
+            Path("."),
+            Path(""),
+        ):
+            with self.assertRaises(PathValidationError):
+                restore_snapshot_file(repo, snap.id, "docs/blob.bin", bad_out)
+
+        # Symlink target (existing & dangling)
+        outside_file = self.root / "outside.bin"
+        outside_file.write_bytes(b"untouched")
+        sym_existing = self.root / "sym_existing.bin"
+        sym_existing.symlink_to(outside_file)
+        with self.assertRaises(PathValidationError):
+            restore_snapshot_file(repo, snap.id, "docs/blob.bin", sym_existing, overwrite=True)
+        self.assertEqual(outside_file.read_bytes(), b"untouched")
+
+        sym_dangling = self.root / "sym_dangling.bin"
+        sym_dangling.symlink_to(self.root / "does_not_exist.bin")
+        with self.assertRaises(PathValidationError):
+            restore_snapshot_file(repo, snap.id, "docs/blob.bin", sym_dangling, overwrite=True)
+
+        # Symlink ancestor directory (direct and nested under non-existent child)
+        outside_dir = self.root / "outside_dir"
+        outside_dir.mkdir()
+        sym_dir = self.root / "sym_dir"
+        sym_dir.symlink_to(outside_dir)
+        with self.assertRaises(PathValidationError):
+            restore_snapshot_file(repo, snap.id, "docs/blob.bin", sym_dir / "blob.bin")
+        with self.assertRaises(PathValidationError):
+            restore_snapshot_file(repo, snap.id, "docs/blob.bin", sym_dir / "sub" / "blob.bin")
+        self.assertEqual(list(outside_dir.iterdir()), [])
+
+        # Corrupt final chunk of multi-chunk file -> CorruptDataError, nothing written
+        cpath = repo.chunk_path(entry.chunks[-1].sha256)
+        raw = bytearray(cpath.read_bytes())
+        raw[-1] ^= 0xFF
+        cpath.write_bytes(bytes(raw))
+        corrupt_out = self.root / "no_create" / "blob.bin"
+        with self.assertRaises(CorruptDataError):
+            restore_snapshot_file(repo, snap.id, "docs/blob.bin", corrupt_out)
+        self.assertFalse(corrupt_out.exists())
+        self.assertFalse(corrupt_out.parent.exists())
