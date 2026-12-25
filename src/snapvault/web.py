@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -302,7 +302,7 @@ class SnapVaultRequestHandler(BaseHTTPRequestHandler):
         cookie = SimpleCookie()
         try:
             cookie.load(cookie_hdr)
-        except Exception:
+        except (CookieError, ValueError):
             return None
         morsel = cookie.get(_COOKIE_NAME)
         return morsel.value if morsel else None

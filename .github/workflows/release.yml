@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff, ty, and build
+        run: python3 -m pip install --no-cache-dir ruff ty build
+
+      - name: Verify tag matches package version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python3 -c '
+          import os, tomllib
+          tag = os.environ["TAG_NAME"]
+          with open("pyproject.toml", "rb") as f:
+              ver = tomllib.load(f)["project"]["version"]
+          expected = f"v{ver}"
+          assert tag == expected, f"Tag {tag!r} does not match pyproject.toml version {expected!r}"
+          print(f"Verified release tag matches version: {tag}")
+          '
+
+      - name: Check formatting with ruff
+        run: ruff format --check src tests
+
+      - name: Run ruff lint
+        run: ruff check .
+
+      - name: Run ty typecheck (Linux & Windows targets)
+        run: |
+          ty check --python-platform linux .
+          ty check --python-platform win32 .
+
+      - name: Run unittest suite
+        env:
+          PYTHONPATH: src
+        run: python3 -m unittest discover -s tests -p "test_*.py" -v
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install build
+        run: python3 -m pip install --no-cache-dir build
+
+      - name: Build wheel, sdist, and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          python3 -m build
+          python3 -c 'import glob, zipfile; whl = glob.glob("dist/*.whl")[0]; names = zipfile.ZipFile(whl).namelist(); count = names.count("snapvault/static/app.js"); assert count == 1, f"Expected 1 app.js entry in wheel, found {count}"; print("Verified wheel:", whl)'
+          (cd dist && sha256sum *.whl *.tar.gz > CHECKSUMS.sha256 && sha256sum -c CHECKSUMS.sha256)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          prerelease_flag=()
+          if [[ "$TAG_NAME" == *-* ]]; then
+            prerelease_flag=(--prerelease)
+          fi
+          gh release create "$TAG_NAME" \
+            --verify-tag \
+            --title "SnapVault ${TAG_NAME}" \
+            --generate-notes \
+            "${prerelease_flag[@]}" \
+            dist/*.whl dist/*.tar.gz dist/CHECKSUMS.sha256

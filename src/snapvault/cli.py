@@ -20,6 +20,7 @@ from snapvault.snapshot import (
     list_snapshots,
     load_snapshot,
     restore_snapshot,
+    restore_snapshot_file,
 )
 from snapvault.verify import run_doctor, verify_repo
 from snapvault.web import create_server
@@ -90,6 +91,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--overwrite", action="store_true", help="Overwrite existing destination files"
     )
     p_restore.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_restore_file = sub.add_parser(
+        "restore-file", help="Safely restore a single file from a snapshot"
+    )
+    p_restore_file.add_argument(
+        "--repo", required=True, type=Path, help="Repository directory path"
+    )
+    p_restore_file.add_argument("snapshot_id", help="Snapshot ID")
+    p_restore_file.add_argument("rel_path", help="Relative POSIX path inside snapshot")
+    p_restore_file.add_argument("--output", required=True, type=Path, help="Output file path")
+    p_restore_file.add_argument(
+        "--overwrite", action="store_true", help="Overwrite existing output file"
+    )
+    p_restore_file.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_verify = sub.add_parser("verify", help="Run anti-bitrot verification on chunks & manifests")
     p_verify.add_argument("--repo", required=True, type=Path, help="Repository directory path")
@@ -219,6 +234,25 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_restore_file(args: argparse.Namespace) -> int:
+    repo = CasRepository.open(args.repo)
+    result = restore_snapshot_file(
+        repo,
+        args.snapshot_id,
+        args.rel_path,
+        args.output,
+        overwrite=args.overwrite,
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        print(
+            f"Restored {result['path']} ({_format_bytes(result['size'])}, "
+            f"{result['sha256'][:12]}...) to {result['output']}"
+        )
+    return 0
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     repo = CasRepository.open(args.repo)
     report = verify_repo(repo)
@@ -306,6 +340,7 @@ _DISPATCH = {
     "show": _cmd_show,
     "diff": _cmd_diff,
     "restore": _cmd_restore,
+    "restore-file": _cmd_restore_file,
     "verify": _cmd_verify,
     "doctor": _cmd_doctor,
     "prune": _cmd_prune,
