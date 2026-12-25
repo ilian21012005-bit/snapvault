@@ -118,6 +118,26 @@ class RepoStats:
 
 
 @dataclass(frozen=True, slots=True)
+class DiffChunkStats:
+    """Chunk deduplication and reuse statistics between two snapshots."""
+
+    chunks_a: int
+    chunks_b: int
+    reused_chunks: int
+    unique_a_chunks: int
+    unique_b_chunks: int
+    total_unique_chunks: int
+    reused_bytes: int
+    unique_a_bytes: int
+    unique_b_bytes: int
+    reuse_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize chunk stats to JSON-compatible dictionary."""
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
 class DiffItem:
     """Single file change between two snapshots."""
 
@@ -127,6 +147,7 @@ class DiffItem:
     new_size: int | None
     old_sha256: str | None
     new_sha256: str | None
+    size_delta: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,17 +160,29 @@ class DiffResult:
     modified: tuple[DiffItem, ...]
     removed: tuple[DiffItem, ...]
     unchanged_count: int
+    unchanged: tuple[str, ...] = ()
+    added_bytes: int = 0
+    removed_bytes: int = 0
+    size_delta: int = 0
+    chunk_stats: DiffChunkStats | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize diff result to JSON-compatible dictionary."""
-        return {
+        payload: dict[str, Any] = {
             "snapshot_a": self.snapshot_a,
             "snapshot_b": self.snapshot_b,
             "added": [asdict(item) for item in self.added],
             "modified": [asdict(item) for item in self.modified],
             "removed": [asdict(item) for item in self.removed],
+            "unchanged": list(self.unchanged),
             "unchanged_count": self.unchanged_count,
+            "added_bytes": self.added_bytes,
+            "removed_bytes": self.removed_bytes,
+            "size_delta": self.size_delta,
         }
+        if self.chunk_stats is not None:
+            payload["chunk_stats"] = self.chunk_stats.to_dict()
+        return payload
 
 
 @dataclass(frozen=True, slots=True)

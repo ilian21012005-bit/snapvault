@@ -36,16 +36,17 @@ flowchart LR
 - **Atomic Crash-Safe Writes**: All chunks, manifests, and config files are written via `tempfile` + `fsync` + `os.chmod(0o600)` + `os.replace`, with `0o700` repository directories.
 - **SQLite Index (`index.db`)**: Tracks chunk sizes and snapshot metadata to compute `logical_bytes`, `stored_bytes`, `dedup_ratio`, and `space_savings_pct`.
 
-### 2. Immutable Snapshots, `.snapvaultignore` & Safe Restore (`snapshot.py`, `ignore.py`)
+### 2. Immutable Snapshots, `.snapvaultignore` & Safe Restore (`snapshot.py`, `manifest.py`, `restore.py`, `ignore.py`)
 - **`.snapvaultignore` & `--exclude`**: Reads an optional non-symlink `.snapvaultignore` at the source root (ignoring empty lines and `#` comments) plus repeatable `--exclude` patterns or API `exclude_patterns`. Supports directory rules (`__pycache__/`), basename globs (`*.tmp`), and path globs (`dist/**`, `foo/*.log`), pruning ignored directories early during `os.walk`.
 - **Safe Directory Walk**: Skips the repository directory (if nested inside source) and ignores symlinks resolving outside the source root.
-- **Tamper-Evident Manifests**: Each snapshot (`snapshots/<id>.json`) stores sorted file metadata, chunk references, and a canonical SHA-256 `root_checksum`.
-- **Strict Anti-Path-Traversal Restore & Single-File Recovery**: Validates every relative path against `..`, absolute/drive prefixes, NUL bytes, and intermediate symlink escapes before writing files atomically (`restore`, `restore-file`) or streaming verified single-file bytes via `iter_snapshot_file_chunks()` / `read_snapshot_file_bytes()`.
+- **Tamper-Evident Manifests (`manifest.py`)**: Each snapshot (`snapshots/<id>.json`) stores sorted file metadata, chunk references, and a canonical SHA-256 `root_checksum`. Parsing, invariant checks, serialization, and safe disk I/O live in `manifest.py` (re-exported from `snapshot.py`).
+- **Rich Snapshot Diffing (`diff_snapshots`)**: Reports added, modified (old/new size and signed `size_delta`), removed, and unchanged files alongside unique/reused chunk counts, byte breakdowns, and `reuse_pct`.
+- **Strict Anti-Path-Traversal Restore & Single-File Recovery (`restore.py`)**: Validates every relative path against `..`, absolute/drive prefixes, NUL bytes, and intermediate symlink escapes before writing files atomically (`restore`, `restore-file`) or streaming verified single-file bytes via `iter_snapshot_file_chunks()` / `read_snapshot_file_bytes()`.
 - **Scope Note (Encryption at Rest)**: Encryption at rest is intentionally **out of scope** to keep SnapVault's core strictly stdlib-only and dependency-free. To protect backups at rest, store repositories on encrypted volumes (LUKS, FileVault, BitLocker) or wrap exports with external tools such as `age` or `gpg`.
 
 ### 3. Anti-Bitrot Verification & Repository Doctor (`verify.py`)
 - **`verify`**: Scrubs every `.zlib` chunk on disk (decompression + SHA-256 verification against its address) and validates every snapshot manifest's `root_checksum` and chunk references.
-- **`doctor`**: Inspects `0700`/`0600` directory and file permissions, checks for unexpected symlinks, validates `config.json` `format_version`, runs SQLite `PRAGMA integrity_check`, and counts snapshots and orphaned chunks.
+- **`doctor`**: Inspects `0700`/`0600` directory and file permissions, checks for unexpected symlinks, validates `config.json` `format_version`, runs SQLite `PRAGMA integrity_check`, verifies chunk integrity on disk, flags leftover `.tmp*` staging files from interrupted writes, and counts snapshots, corrupt chunks, and orphaned chunks.
 
 ### 4. GFS Retention & Garbage Collection (`retention.py`)
 - Applies `keep_last`, `keep_daily`, `keep_weekly`, and `keep_monthly` policies deterministically.
@@ -55,7 +56,7 @@ flowchart LR
 - Binds strictly to loopback addresses (`127.0.0.1` / `::1`) via `ThreadingHTTPServer` (`allow_reuse_address`, `15s` socket timeout) with strict `Host`/`Origin` DNS-rebinding guards, sliding-window login rate limiting, and FIFO TTL sessions.
 - Constant-time `hmac.compare_digest` Bearer token and `HttpOnly; SameSite=Strict` session cookie authentication.
 - Strict Content Security Policy (`default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'`), zero `innerHTML`, zero inline scripts/styles.
-- WCAG 2.2 AA Dark/Light dashboard with `tabular-nums` KPIs, Snapshot Timeline, File Explorer with live `X / Y files` counter and one-click **Download** button, Diff Viewer, 1-click Integrity Scrub, `<dialog role="alertdialog">` Prune confirmation, and keyboard shortcuts (`/` focuses file filter, `r` refreshes dashboard, `Esc` closes dialog).
+- WCAG 2.2 AA Dark/Light dashboard with `tabular-nums` KPIs, Snapshot Timeline, File Explorer with live `X / Y files` counter and one-click **Download** button, compact Diff Viewer with size deltas and chunk reuse bar, 1-click Integrity Scrub, `<dialog role="alertdialog">` Prune confirmation, and keyboard shortcuts (`/` focuses file filter, `r` refreshes dashboard, `Esc` closes dialog).
 
 ---
 
@@ -119,10 +120,33 @@ curl -H "Authorization: Bearer <TOKEN>" \
 | `/api/snapshots` | `GET` | Required | List snapshot summaries |
 | `/api/snapshots/{id}` | `GET` | Required | Full snapshot manifest & files |
 | `/api/snapshots/{id}/file?path=...` | `GET` | Required | Download & SHA-256 verify single file |
-| `/api/diff?a=...&b=...` | `GET` | Required | Compare two snapshots |
+| `/api/diff?from=...&to=...` | `GET` | Required | Compare two snapshots with deltas & chunk reuse stats (legacy `?a=...&b=...` alias supported) |
 | `/api/verify` | `POST` | Required | Run anti-bitrot scrub |
 | `/api/backup` | `POST` | Required | Trigger new snapshot (optional `exclude_patterns`) |
 | `/api/prune` | `POST` | Required | GFS preview (`dry_run: true`) or GC |
+
+---
+
+## Benchmarks
+
+Measured with [`scripts/benchmark_cdc.py`](scripts/benchmark_cdc.py) (stdlib-only, pure Python Gear CDC + zlib level 6) on:
+- **Python**: `3.12.16`
+- **OS**: `Linux-6.18.65-x86_64-with-glibc2.39`
+- **CPU**: `Intel(R) Xeon(R) CPU @ 2.00GHz` (`4` vCPUs)
+- **Workload**: 8 MiB synthetic corpus per test (`structured-text` JSON-lines logs and `random-binary` SHAKE-128 stream), followed by a second snapshot with **137 bytes prepended** at offset 0.
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 scripts/benchmark_cdc.py --size-mib 8 --prepend-bytes 137
+```
+
+| Corpus | Base (s) | Base MiB/s | Shifted (s) | Shifted MiB/s | Chunks (Base) | Gear CDC Reuse | Fixed 128 KiB Reuse | Diff Byte Reuse | Diff (ms) | Combined Ratio | Space Saved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `structured-text` (8 MiB + 137 B) | 3.940 | 2.03 | 3.255 | 2.46 | 19 | **94.7%** (18/19) | 0.0% | 94.1% | 1.20 | 13.87x | 92.8% |
+| `random-binary` (8 MiB + 137 B) | 3.770 | 2.12 | 2.030 | 3.94 | 45 | **97.8%** (44/45) | 0.0% | 97.4% | 1.64 | 1.95x | 48.7% |
+
+Exact storage bytes recorded across both snapshots (`16,777,353` logical bytes each):
+- `structured-text`: `1,141,583 B` stored (base) → `1,209,631 B` stored (base + shifted).
+- `random-binary`: `8,391,543 B` stored (base) → `8,609,601 B` stored (base + shifted).
 
 ---
 

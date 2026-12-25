@@ -535,6 +535,62 @@ textarea {
   margin-bottom: 10px;
 }
 
+.diff-chunk-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.diff-chunk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.reuse-bar {
+  width: 100%;
+  height: 8px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: var(--border-subtle);
+}
+
+.reuse-bar::-webkit-progress-bar {
+  background: var(--border-subtle);
+  border-radius: 999px;
+}
+
+.reuse-bar::-webkit-progress-value {
+  background: var(--success);
+  border-radius: 999px;
+}
+
+.reuse-bar::-moz-progress-bar {
+  background: var(--success);
+  border-radius: 999px;
+}
+
+.delta-pos {
+  color: var(--success);
+}
+
+.delta-neg {
+  color: var(--danger);
+}
+
+.delta-zero {
+  color: var(--text-muted);
+}
+
 .prune-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));

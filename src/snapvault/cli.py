@@ -205,6 +205,13 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_signed_bytes(delta: int) -> str:
+    if delta == 0:
+        return "0 B"
+    sign = "+" if delta > 0 else "-"
+    return f"{sign}{_format_bytes(abs(delta))}"
+
+
 def _cmd_diff(args: argparse.Namespace) -> int:
     repo = CasRepository.open(args.repo)
     diff = diff_snapshots(repo, args.snapshot_a, args.snapshot_b)
@@ -214,10 +221,24 @@ def _cmd_diff(args: argparse.Namespace) -> int:
         print(
             f"Diff {diff.snapshot_a} -> {diff.snapshot_b}: "
             f"+{len(diff.added)} ~{len(diff.modified)} -{len(diff.removed)} "
-            f"({diff.unchanged_count} unchanged)"
+            f"({diff.unchanged_count} unchanged, delta {_format_signed_bytes(diff.size_delta)})"
         )
+        if diff.chunk_stats is not None:
+            cs = diff.chunk_stats
+            print(
+                f"Chunks: reused {cs.reused_chunks}/{cs.chunks_b} ({cs.reuse_pct:.1f}%), "
+                f"+{cs.unique_b_chunks} new ({_format_bytes(cs.unique_b_bytes)}), "
+                f"-{cs.unique_a_chunks} removed ({_format_bytes(cs.unique_a_bytes)})"
+            )
         for item in (*diff.added, *diff.modified, *diff.removed):
-            print(f"  [{item.status}] {item.path}")
+            if item.status in ("added", "removed"):
+                detail = f"({_format_signed_bytes(item.size_delta)})"
+            else:
+                old_str = _format_bytes(item.old_size or 0)
+                new_str = _format_bytes(item.new_size or 0)
+                delta_str = _format_signed_bytes(item.size_delta)
+                detail = f"({old_str} -> {new_str}, {delta_str})"
+            print(f"  [{item.status}] {item.path} {detail}")
     return 0
 
 

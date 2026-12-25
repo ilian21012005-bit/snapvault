@@ -218,6 +218,14 @@
             </div>
             <div id="diff-results" class="hidden">
               <div class="diff-summary" id="diff-summary"></div>
+              <div class="diff-chunk-stats hidden" id="diff-chunk-stats">
+                <div class="diff-chunk-row">
+                  <span id="diff-chunk-label" class="muted-text tabular"></span>
+                  <span id="diff-chunk-pct" class="badge badge-neutral tabular"></span>
+                </div>
+                <progress id="diff-reuse-bar" class="reuse-bar" max="100" value="0" aria-label="Chunk reuse percentage"></progress>
+                <div id="diff-chunk-meta" class="muted-text tabular"></div>
+              </div>
               <div class="table-wrap">
                 <table class="data-table">
                   <thead>
@@ -226,6 +234,7 @@
                       <th>Path</th>
                       <th class="num">Old Size</th>
                       <th class="num">New Size</th>
+                      <th class="num">Delta</th>
                     </tr>
                   </thead>
                   <tbody id="diff-tbody"></tbody>
