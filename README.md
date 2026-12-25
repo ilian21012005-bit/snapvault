@@ -1,6 +1,7 @@
 # SnapVault
 
 [![CI](https://github.com/ilian21012005-bit/snapvault/actions/workflows/ci.yml/badge.svg)](https://github.com/ilian21012005-bit/snapvault/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ilian21012005-bit/snapvault?label=release)](https://github.com/ilian21012005-bit/snapvault/releases/latest)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776ab.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-0ea5e9.svg)](#key-features--architecture)
