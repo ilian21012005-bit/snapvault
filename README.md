@@ -60,6 +60,20 @@ flowchart LR
 
 ---
 
+## Screenshots
+
+Captured directly from a running `snapvault serve` instance on a synthetic demo repository (`/tmp/sv-demo-repo`, 2 snapshots: `initial-backup` → `after-refactor`).
+
+### Dashboard & File Explorer
+
+![SnapVault Web Dashboard showing deduplication KPIs, healthy anti-bitrot scrub status, snapshot timeline, and file explorer](docs/screenshots/dashboard.png)
+
+### Snapshot Diff & Chunk Reuse
+
+![SnapVault Diff Viewer comparing initial-backup to after-refactor with added, modified, and removed files plus 81.9% chunk reuse bar](docs/screenshots/diff.png)
+
+---
+
 ## Quick Start
 
 ### CLI
